@@ -1,8 +1,9 @@
-# Prerequisite link criteria (v6.2)
+# Prerequisite link criteria (v7.0)
 
-**Scope:** one path per **topic**, whose steps are **concepts** (grouping's concept bundles
-across every PDF of the topic, `services/concept_units.py`). Grouping and extraction are read,
-never changed.
+**Scope:** one path per **topic**, whose steps are **concepts**. A concept is one group of
+learning objects exactly as the lesson pipeline stored it, named by the group's label
+(`services/concept_units.py`). The learning path reads the groups and their learning objects and
+nothing else: it does not join groups, rename them, or read the PDF or its extracted blocks.
 
 **The idea:** two questions, two kinds of evidence. **Whether** a link exists comes from the text
 (a name, terms one concept explains, a heading). **Which way** it points comes from the lesson's
@@ -19,8 +20,8 @@ order. A text link nothing contradicts is accepted; a contradicted one goes to t
 | 4 Order | `publishing.order_with_links` | Kahn's topological sort; ties go to the topic's merged PDF order. |
 
 Relatedness (`relatedness.py`) and the meaning clue are **recorded, not counted**. Without the
-encoder the verdicts are the same; only those two numbers are missing. Their cutoffs are stored in
-`calibration/weights.json` (measured 2026-09-30).
+encoder the verdicts are the same; only those two numbers are missing. The meaning clue's cutoff is
+stored in `calibration/weights.json` (measured 2026-09-30).
 
 The adaptive engine then walks the saved path and detours through the nearest prerequisite
 (`adaptive/services.py`).
@@ -37,12 +38,18 @@ The adaptive engine then walks the saved path and detours through the nearest pr
 
 **Part names.** The extractor stores a term in its learning object's title and the explanation in
 its content, so "Pollination" is never written in Pollination's own text. Each member's title
-(numbering and "(Part n of m)" removed, at most 6 stems, not the concept's own name) is also a name
+(numbering removed, at most 6 stems, not the concept's own name) is also a name
 of the concept, but only towards concepts sharing a PDF with it: across PDFs the direction is the
 merged order's guess, and there "The Digestive System" (members Mouth, Stomach, ...) became the
 accepted prerequisite of every concept mentioning the stomach. `records.name.parts` lists the part
 titles named; the reason reads "Everyday Examples names Pollination and Fertilization, parts of How
 Flowering Plants Reproduce."
+
+**Headings.** A concept sits under the headings stored on its own learning objects
+(`section_title`) and no others. A learning object does not record the bigger section it is printed
+inside, so "Solid", stored under its own heading "Solid", is not seen as sitting under "Matter".
+Until the lesson pipeline stores that enclosing heading, the heading clue cannot link Matter to
+Solid, and Solid, Liquid and Gas are not seen as `parallel`.
 
 ## The verdict
 
@@ -62,7 +69,7 @@ PDFs does not block a link: a figure pair is accepted in PDF order, a cross-PDF 
 order. A suggestion's direction: a figure after the text its description refers to, else the order;
 across PDFs the name clue's direction if it has one, else the merged order; otherwise the order.
 
-Each stored link's `evidence` holds `rule: "reference-order"`, `version: "6.2"`, `direction_from`
+Each stored link's `evidence` holds `rule: "reference-order"`, `version: "7.0"`, `direction_from`
 (`heading`, `pdf_order`, `figure`, `name`, `merged_order`, `pdf_agreement`), `contradictions`, the
 clue votes (oriented prerequisite-first), each clue's numbers, `relatedness`, `confidence` (share of
 the deciding clues that agree; used to break loops) and `semantic`. `reasons.link_reason` turns
@@ -79,21 +86,27 @@ every derivation; `approved` and `rejected` come from a teacher and are never ov
 `accepted` and `approved` shape the order. Loops made of teacher links are refused
 (`services/teacher_links.py`).
 
-## Course level (across topics)
+## Course level (across topics): deferred
 
-`services/course_criteria.py` pairs concepts of **different** topics of one course. Relatedness
-gates a pair (`related_cutoff`); the structure is the teacher's **outline order** (headings and PDF
-order cannot compare topics). Only name and terms vote, and they must agree: with the outline →
-accepted; against it → pending, `contradicts_outline`; anything else → no link. The meaning clue is
-recorded, not counted. Stored as `CourseConceptLink` (`services/course_links.py`), shown on the
-Course path page, refreshed when a topic is published.
-
-**Every derived course link is stored as a suggestion** (`course_links.DERIVED_STATUS`): the rule's
-verdict shows in its evidence and reason text, but only a teacher's approval lets a course link reach
-learners (`published.course_prerequisites` reads accepted and approved).
+Links between topics of one course are deferred to the 100% version. The design that existed
+(removed 2026-10-20, restorable from commit `5e45893`): relatedness gated a pair, the teacher's
+outline order was the structure, name and terms had to agree, and every derived course link was
+stored as a suggestion for the teacher. The `CourseConceptLink` table is kept.
 
 ## Version
 
 v6.2 (2026-10-06): the text decides whether two concepts are linked, the lesson's order which way;
 figures and concepts from different PDFs do not block a link, two owned terms are needed, and a
 concept is also named by its parts' titles within a shared PDF.
+
+v6.3 (2026-10-21): v6.2 plus printed-in headings: a term printed inside a section also sits under
+that section's heading, so the heading and `parallel` clues see the lesson's nesting. A link the
+heading clue accepts no longer adds "names ... more than the reverse" to its reason.
+
+v7.0 (2026-11-12): the learning path reads only the lesson pipeline's groups and learning objects.
+Removed: printed-in headings (they were read from the stored PDF blocks), the join of
+"(Part n of m)" pieces, and the join of same-name groups. A concept is named by its group's label.
+The clues and the verdict table are unchanged from v6.2. Measured on the three sample topics, the
+step order did not change, but heading links such as Matter -> Solid dropped to suggestions,
+sibling concepts are linked in PDF order (Solid -> Liquid -> Gas), and "Everyday Examples" in
+Solid, Liquid and Gas is two concepts, one per PDF.

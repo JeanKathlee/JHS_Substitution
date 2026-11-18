@@ -285,17 +285,48 @@ OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "10m")
 # Questions generated per learning object, per thinking order. Lower these
 # while iterating: each thinking order is one LLM call, and the count drives
 # how much that call has to write.
-# Questions asked for per tier on each run. Above the teacher's minimum of 3
-# per tier, so a run that loses a few (malformed, not grounded in the lesson,
-# or relabelled into the other tier) still usually reaches it.
+# Questions drafted per tier in one call. Above the minimum below, so a call
+# that loses a few (malformed, not supported by the concept's text, or
+# relabelled into the other tier) still usually reaches it.
 QUESTION_COUNT_LOT = int(os.getenv("QUESTION_COUNT_LOT", "5"))
 QUESTION_COUNT_HOT = int(os.getenv("QUESTION_COUNT_HOT", "5"))
 # What every concept needs before the teacher moves past the Questions step.
 # The page reads these from the API; nothing else holds a copy.
 QUESTION_MIN_LOT = int(os.getenv("QUESTION_MIN_LOT", "4"))
 QUESTION_MIN_HOT = int(os.getenv("QUESTION_MIN_HOT", "2"))
-# Rounds one "Generate" click runs, each one only for concepts still short.
+# Rounds of write, check, classify and save per concept; a round after the
+# first runs only while the concept is still short of the minimum, and carries
+# the previous round's rejection reasons into the prompt.
 QUESTION_GENERATION_ROUNDS = int(os.getenv("QUESTION_GENERATION_ROUNDS", "3"))
+# How many of a round's rejected drafts, each with its reason, the next round's
+# prompt lists. A round drafts at most 10 per concept (5 per tier); 6 keeps the
+# prompt short while still covering most of them.
+QUESTION_CORRECTION_LIMIT = int(os.getenv("QUESTION_CORRECTION_LIMIT", "6"))
+# How each tier's drafts are split between multiple choice and true/false.
+QUESTION_FORMAT_WEIGHT_MCQ = int(os.getenv("QUESTION_FORMAT_WEIGHT_MCQ", "2"))
+QUESTION_FORMAT_WEIGHT_TF = int(os.getenv("QUESTION_FORMAT_WEIGHT_TF", "1"))
+# Sampling temperature and output budget of one question-writing call, and how
+# many tries that call gets: a try fails when the reply is not valid JSON or
+# holds no well-formed question.
+QUESTION_TEMPERATURE = float(os.getenv("QUESTION_TEMPERATURE", "0.7"))
+QUESTION_NUM_PREDICT = int(os.getenv("QUESTION_NUM_PREDICT", "3072"))
+QUESTION_MAX_UNUSABLE_REPLIES = int(os.getenv("QUESTION_MAX_UNUSABLE_REPLIES", "2"))
+
+# Learning path criteria (learning_path/CRITERIA.md). The name and owned-term
+# clues follow RefD (Liang et al., EMNLP 2015): A is a prerequisite of B when B
+# refers to A more than A refers to B. The four values below are defaults, not
+# values from a study: a sentence needs MIN_SENTENCE_WORDS words; a term needs
+# MIN_TERM_LETTERS letters (3 keeps names like "Gas"); a title of more than
+# MAX_NAME_TERMS stems is a sentence, not a name; a passage refers to another
+# concept when it uses MIN_SHARED_TERMS of its owned terms (1 would accept
+# links resting on one shared word without the teacher).
+LEARNING_PATH_MIN_SENTENCE_WORDS = int(os.getenv("LEARNING_PATH_MIN_SENTENCE_WORDS", "4"))
+LEARNING_PATH_MIN_TERM_LETTERS = int(os.getenv("LEARNING_PATH_MIN_TERM_LETTERS", "3"))
+LEARNING_PATH_MAX_NAME_TERMS = int(os.getenv("LEARNING_PATH_MAX_NAME_TERMS", "6"))
+LEARNING_PATH_MIN_SHARED_TERMS = int(os.getenv("LEARNING_PATH_MIN_SHARED_TERMS", "2"))
+# Questions each published step carries per thinking order.
+LEARNING_PATH_QUESTIONS_LOT = int(os.getenv("LEARNING_PATH_QUESTIONS_LOT", "2"))
+LEARNING_PATH_QUESTIONS_HOT = int(os.getenv("LEARNING_PATH_QUESTIONS_HOT", "1"))
 
 ADAPTIVE_VARIANT_GENERATION_ENABLED = os.getenv(
     "ADAPTIVE_VARIANT_GENERATION_ENABLED", "True"
@@ -335,29 +366,17 @@ QUESTION_LLM_MODEL = (
     else os.getenv("QUESTION_LLM_MODEL", "llama3.2:3b")
 )
 QUESTION_LLM_KEEP_ALIVE = os.getenv("QUESTION_LLM_KEEP_ALIVE", "30m")
-QUESTION_OVERGENERATION_FACTOR = float(
-    os.getenv("QUESTION_OVERGENERATION_FACTOR", "1.0")
-)
 
-# Corrective-RAG grounding gate for generated questions
-# (question_generation/services/grounding.py). Every draft is checked against
-# the topic's own PDF text before it can become a final question.
+# The answer check (question_generation/services/grounding.py): every draft's
+# answer is checked against the text of the concept it was written from before
+# it can become a final question.
 QUESTION_VALIDATION_ENABLED = os.getenv(
     "QUESTION_VALIDATION_ENABLED", "True"
 ).lower() in {"1", "true", "yes"}
-# Passages retrieved per draft. Three is enough to carry the one sentence a
-# question turns on plus its neighbours; more mostly dilutes the judge prompt.
-QUESTION_VALIDATION_TOP_K = int(os.getenv("QUESTION_VALIDATION_TOP_K", "3"))
-# Corrective passes after the first. Each one is a full set of LLM calls, so
-# this trades run time for bank completeness; the loop stops early once the
-# quota is met.
-QUESTION_VALIDATION_MAX_RETRIES = int(
-    os.getenv("QUESTION_VALIDATION_MAX_RETRIES", "1")
-)
-# The judging model. Deliberately separate from QUESTION_LLM_MODEL so the
-# judge can be a different (or larger) model than the generator.
+# The checking model: a different, larger model than the one that writes the
+# drafts (openai/gpt-oss-20b), so a draft is not checked by its own writer.
 QUESTION_JUDGE_MODEL = (
-    os.getenv("GROQ_JUDGE_MODEL", GROQ_TEXT_MODEL) if LLM_PROVIDER == "groq"
+    os.getenv("GROQ_JUDGE_MODEL", "openai/gpt-oss-120b") if LLM_PROVIDER == "groq"
     else os.getenv("QUESTION_JUDGE_MODEL", QUESTION_LLM_MODEL)
 )
 QUESTION_JUDGE_TIMEOUT = int(
@@ -369,6 +388,10 @@ QUESTION_JUDGE_TIMEOUT = int(
 # pipeline; DEBUG adds the per-item detail (each drafted question, each
 # duplicate or surplus dropped) that would otherwise bury it.
 MAVIA_LOG_LEVEL = os.getenv("MAVIA_LOG_LEVEL", "INFO").upper()
+# The same switch for question generation and the learning path alone: DEBUG
+# prints their full trace (each prompt sent to the LLM, each drafted question,
+# every concept's owned words and every pair's clues) without the other apps' detail.
+MAVIA_TRACE_LEVEL = os.getenv("MAVIA_TRACE_LEVEL", MAVIA_LOG_LEVEL).upper()
 
 LOGGING = {
     "version": 1,
@@ -401,8 +424,8 @@ LOGGING = {
         # dropped by Python's last-resort handler, which passes WARNING and
         # above only.
         "lessons": {"handlers": ["trace"], "level": MAVIA_LOG_LEVEL, "propagate": False},
-        "question_generation": {"handlers": ["trace"], "level": MAVIA_LOG_LEVEL, "propagate": False},
-        "learning_path": {"handlers": ["trace"], "level": MAVIA_LOG_LEVEL, "propagate": False},
+        "question_generation": {"handlers": ["trace"], "level": MAVIA_TRACE_LEVEL, "propagate": False},
+        "learning_path": {"handlers": ["trace"], "level": MAVIA_TRACE_LEVEL, "propagate": False},
         "course": {"handlers": ["trace"], "level": MAVIA_LOG_LEVEL, "propagate": False},
         # the mobile engine's computations, one line each: BKT, baseline,
         # starting mastery, the ladder's reason and the command it sends

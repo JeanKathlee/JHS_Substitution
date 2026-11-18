@@ -26,6 +26,12 @@ import {
   generateObjectVersions,
   keepVersionText,
   reviewQuestionPairing,
+  uploadQuestionnaire,
+  fetchQuestionnaires,
+  deleteQuestionnaire,
+  keepTopicQuestion,
+  checkTopicQuestion,
+  checkAllTopicQuestions,
   startQuestionGeneration,
   startTopicQuestionGeneration,
   updateLearningObject,
@@ -300,30 +306,6 @@ function versionSummary(group) {
   return `${versions} from ${files.size} file${files.size === 1 ? "" : "s"}`;
 }
 
-// A question leaves the review queue as soon as the teacher has ruled on it.
-// Declining sets `teacher_unpaired`, which is a decision -- not an unreviewed
-// state -- so it must not keep the question in the queue. `auto_confirmed`
-// never needed a teacher at all. Exported so the classification can be tested
-// without rendering the panel.
-export const PENDING_REVIEW_STATUSES = ["pending_review", "unmatched"];
-
-export function questionReviewState(question) {
-  const link = question?.learning_object_links?.[0];
-  const status = link?.review_status || "unmatched";
-  const isPending = PENDING_REVIEW_STATUSES.includes(status);
-  let label = "Needs review";
-  if (status === "auto_confirmed") {
-    label = "Auto-paired";
-  } else if (status === "teacher_confirmed") {
-    label = link?.method === "teacher_selected" ? "Moved" : "Paired";
-  } else if (status === "teacher_unpaired") {
-    label = "Unpaired";
-  } else if (status === "unmatched") {
-    label = "No confident match";
-  }
-  return { status, isPending, label };
-}
-
 // Why a question rated "create" stays out of the learner quiz.
 const NOT_SERVED_TIP = "MAVIA maps Bloom's levels to the learner quiz's two tiers: remember, "
   + "understand and apply are LOTS; analyze and evaluate are HOTS. \u201cCreate\u201d has no tier "
@@ -336,7 +318,8 @@ function ReviewQueuePanel({
   busyAction,
   onReviewStepChange,
   generationProps,
-  manualPanel,
+  manualProps,
+  bankProps,
   unlabelledCount = 0,
   labelling = { running: false, error: "" },
   onRetryLabelling,
@@ -349,25 +332,37 @@ function ReviewQueuePanel({
     gaps.shortQuestions > 0 && `${gaps.shortQuestions} concept${gaps.shortQuestions === 1 ? " needs" : "s need"} ${gaps.minimumText}`,
     gaps.outOfDateQuestions > 0 && `${gaps.outOfDateQuestions} concept${gaps.outOfDateQuestions === 1 ? " has" : "s have"} questions to check`,
   ].filter(Boolean);
-  // Both views stay mounted so a running generation or a half-written
+  // All three views stay mounted so a running generation or a half-written
   // question survives switching tabs.
   const [mode, setMode] = useState("generate");
+  const [bankFocus, setBankFocus] = useState(null);
+  const openBank = (groupId = null, tab = "bank") => {
+    setMode(tab);
+    setBankFocus({ groupId, at: Date.now() });
+  };
+  const heldCount = questionPairings.filter((question) => question.status !== "final").length;
   return (
     <section className="connection-review-panel" aria-labelledby="match-suggestion-title">
       <div className="connection-review-heading">
         <div>
-          <span className="connection-eyebrow">Question generation</span>
-          <h3 id="match-suggestion-title">Generate and review questions</h3>
-          <p>Generate questions from confirmed lesson content, then check and edit the saved question list.</p>
+          <span className="connection-eyebrow">Question pairs</span>
+          <h3 id="match-suggestion-title">Questions for this topic</h3>
         </div>
         <span className="connection-source-count">{questionPairings.length} question{questionPairings.length === 1 ? "" : "s"}</span>
       </div>
 
       {labelling.running && (
-        <p role="status" className="connection-unpublished-note">
-          Labelling {unlabelledCount} printed question{unlabelledCount === 1 ? "" : "s"} with
-          their Bloom level, LOTS/HOTS and category…
-        </p>
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="labelling-title" aria-busy="true">
+            <h3 id="labelling-title">Classifying questions from your lesson PDFs</h3>
+            <p role="status">
+              Labelling {unlabelledCount} question{unlabelledCount === 1 ? "" : "s"} printed in the
+              uploaded lesson PDFs with their Bloom level, LOTS/HOTS and category, and finding the
+              concept each one belongs to. This takes a moment.
+            </p>
+            <div className="publish-trace-bar is-indeterminate" aria-hidden="true"><span /></div>
+          </div>
+        </div>
       )}
       {labelling.error && (
         <div className="error-banner" role="alert">
@@ -377,8 +372,13 @@ function ReviewQueuePanel({
           </button>
         </div>
       )}
-      <div className="question-mode-tabs" role="tablist" aria-label="How to add questions">
-        {[["generate", "Generate"], ["manual", "Manual"]].map(([key, label]) => (
+      <div className="question-mode-tabs" role="tablist" aria-label="Questions">
+        {[
+          ["generate", "Generate"],
+          ["manual", "Add questions"],
+          ["review", `Needs review (${heldCount})`],
+          ["bank", "Question bank"],
+        ].map(([key, label]) => (
           <button
             type="button"
             role="tab"
@@ -402,6 +402,7 @@ function ReviewQueuePanel({
           {...generationProps}
           groups={groups}
           materialById={materialById}
+          onOpenBank={openBank}
         />
       </div>
       <div
@@ -410,8 +411,27 @@ function ReviewQueuePanel({
         aria-labelledby="question-mode-manual"
         hidden={mode !== "manual"}
       >
-        {manualPanel}
+        <ManualQuestionPanel {...manualProps} groups={groups} onOpenBank={(tab) => openBank(null, tab)} />
       </div>
+      {["review", "bank"].map((view) => (
+        <div
+          role="tabpanel"
+          key={view}
+          id={`question-mode-${view}-panel`}
+          aria-labelledby={`question-mode-${view}`}
+          hidden={mode !== view}
+        >
+          <QuestionBankPanel
+            {...bankProps}
+            view={view}
+            questionPairings={questionPairings}
+            groups={groups}
+            materialById={materialById}
+            busyAction={busyAction}
+            focus={view === mode ? bankFocus : null}
+          />
+        </div>
+      ))}
 
       <StepDock>
         <button
@@ -446,10 +466,8 @@ function QuestionEditForm({ question, groups, busy, onCancel, onSave }) {
   );
   const [choices, setChoices] = useState(() => [...(question.choices || []), "", "", "", ""].slice(0, 4));
   const [answer, setAnswer] = useState(question.correct_answer || "");
-  const [conceptGroupId, setConceptGroupId] = useState(() => {
-    const link = question.learning_object_links?.[0];
-    return link?.learning_object_group_id ? String(link.learning_object_group_id) : "";
-  });
+  const initialGroupId = question.learning_object_links?.[0]?.learning_object_group_id;
+  const [conceptGroupId, setConceptGroupId] = useState(initialGroupId ? String(initialGroupId) : "");
 
   function changeType(next) {
     setType(next);
@@ -473,7 +491,7 @@ function QuestionEditForm({ question, groups, busy, onCancel, onSave }) {
       <label>Question<textarea required rows="3" value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label>
       <label>Type<select value={type} onChange={(event) => changeType(event.target.value)}><option value="true_false">True/False</option><option value="multiple_choice">Multiple choice</option></select></label>
       <label>Concept to tie to<select value={conceptGroupId} onChange={(event) => setConceptGroupId(event.target.value)}>
-        <option value="">No concept assigned</option>
+        {!initialGroupId && <option value="">Not chosen yet</option>}
         {groups.map((group) => <option value={group.id} key={group.id}>{group.display_title || group.label || group.learning_objects?.[0]?.title || "Untitled concept"}</option>)}
       </select></label>
       {type === "multiple_choice" && choices.map((choice, index) => (
@@ -1031,6 +1049,7 @@ function QuestionGenerationTool({
   onResourcesChange,
   onError,
   onMessage,
+  onOpenBank,
 }) {
   const [generatingKey, setGeneratingKey] = useState("");
   // Structured rather than a formatted string, because the progress dialog
@@ -1136,7 +1155,8 @@ function QuestionGenerationTool({
     setGeneratingKey(`keep-${item.groupId}`);
     onError("");
     try {
-      onResourcesChange(await keepQuestionBank(courseId, topicId, item.groupId));
+      await keepQuestionBank(topicId, item.groupId);
+      onResourcesChange(await fetchLearningResources(courseId, topicId));
       onMessage(`Kept the questions for “${item.conceptLabel}” as they are.`);
     } catch (err) {
       onError(err.message);
@@ -1319,10 +1339,11 @@ function QuestionGenerationTool({
                     <h5>
                       {produced.length} generated question{produced.length === 1 ? "" : "s"}
                     </h5>
-                    <div className="tier-counters">
-                      <TierCounter label="LOTS" count={item.questionCounts.LOT || 0} needed={item.questionMinimum.LOT || 0} />
-                      <TierCounter label="HOTS" count={item.questionCounts.HOT || 0} needed={item.questionMinimum.HOT || 0} />
-                    </div>
+                    {Boolean(produced.length) && (
+                      <button type="button" className="btn btn-secondary btn-small" onClick={() => onOpenBank(item.groupId)}>
+                        Review in question bank
+                      </button>
+                    )}
                   </div>
                   {!produced.length ? (
                     <p className="question-learning-object-empty">
@@ -1376,6 +1397,283 @@ function QuestionGenerationTool({
   );
 }
 
+const SOURCE_NAMES = {
+  generated: "Generated",
+  manual: "Typed",
+  pdf: "Lesson PDF",
+  questionnaire: "Questionnaire",
+};
+
+function conceptTitle(group) {
+  return group?.display_title || group?.label || group?.learning_objects?.[0]?.title || "Untitled concept";
+}
+
+function questionGroupId(question) {
+  return question.learning_object_links?.[0]?.learning_object_group_id ?? null;
+}
+
+function BankQuestionRow({ question, groups, held, busy, onEdit, onDelete, onReview, onKeep, onCheck }) {
+  const [choosing, setChoosing] = useState(false);
+  const [choice, setChoice] = useState("");
+  const link = question.learning_object_links?.[0];
+  const groupId = questionGroupId(question);
+  const concept = groups.find((group) => Number(group.id) === Number(groupId));
+  const suggested = link?.review_status === "pending_review" ? concept : null;
+  const source = question.source_type || "manual";
+  const actions = choosing ? (
+    <form
+      className="version-slot-actions question-bank-choose"
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (await onReview(question, "change", choice)) setChoosing(false);
+      }}
+    >
+      <select required value={choice} onChange={(event) => setChoice(event.target.value)}>
+        <option value="">Choose a concept</option>
+        {groups.map((group) => (
+          <option value={group.id} key={group.id}>{conceptTitle(group)}</option>
+        ))}
+      </select>
+      <button type="submit" className="btn btn-primary btn-small" disabled={busy || !choice}>Save</button>
+      <button type="button" className="btn btn-secondary btn-small" disabled={busy} onClick={() => setChoosing(false)}>Cancel</button>
+    </form>
+  ) : (
+    <div className="version-slot-actions question-bank-actions">
+      {suggested && (
+        <button type="button" className="btn btn-primary btn-small" disabled={busy} onClick={() => onReview(question, "confirm")}>
+          Confirm concept
+        </button>
+      )}
+      {question.can_check_again && (
+        <button type="button" className="btn btn-primary btn-small" disabled={busy} onClick={() => onCheck(question)}>
+          Check again
+        </button>
+      )}
+      {question.can_keep && (
+        <button type="button" className="btn btn-secondary btn-small" disabled={busy} onClick={() => onKeep(question)}>
+          Keep anyway
+        </button>
+      )}
+      <button
+        type="button"
+        className="btn btn-secondary btn-small"
+        disabled={busy}
+        onClick={() => { setChoice(groupId ? String(groupId) : ""); setChoosing(true); }}
+      >
+        {concept ? "Change concept" : "Choose concept"}
+      </button>
+      <button type="button" className="btn btn-secondary btn-small" disabled={busy} onClick={() => onEdit(question)}>Edit</button>
+      <button type="button" className="btn btn-danger btn-small question-bank-delete" disabled={busy} onClick={() => onDelete(question)}>Delete</button>
+    </div>
+  );
+  const levelPills = (
+    <>
+      {question.thinking_order && <span className="question-thinking-pill">{question.thinking_order}</span>}
+      {question.category && (
+        <span className={`question-category-pill ${categoryPillClass(question.category)}`}>{question.category}</span>
+      )}
+    </>
+  );
+  const choiceList = Boolean(question.choices?.length) && (
+    <ul className="generated-question-choices">
+      {question.choices.map((text, index) => (
+        <li className={text === question.correct_answer ? "is-correct" : ""} key={`${question.id}-${index}`}>
+          {text}
+        </li>
+      ))}
+    </ul>
+  );
+
+  if (held) {
+    return (
+      <article className="question-learning-object-card question-concern-card" id={`bank-question-${question.id}`}>
+        <div className="question-review-head">
+          <small className="question-review-from">
+            <b>FROM:</b> {SOURCE_NAMES[source] || "Typed"}{question.source_file ? ` (${question.source_file})` : ""}
+            {concept && <><span aria-hidden="true"> · </span><b>CONCEPT:</b> {conceptTitle(concept)}</>}
+          </small>
+          <div className="generated-question-meta">{levelPills}</div>
+        </div>
+        <strong className="question-review-text">{question.prompt}</strong>
+        {choiceList}
+        <div className="question-learning-object-questions">
+          <div className="version-slot-stale question-review-concerns" role="note">
+            <span>CONCERNS:</span>
+            <ul>{(question.concerns || []).map((concern) => <li key={concern}>{concern}</li>)}</ul>
+          </div>
+          {actions}
+        </div>
+      </article>
+    );
+  }
+
+  return (
+    <li id={`bank-question-${question.id}`}>
+      <div className="question-bank-item">
+        <div className="generated-question-row">
+          <div className="generated-question-meta">
+            <span className={`question-origin-pill is-${source}`}>{SOURCE_NAMES[source] || "Typed"}</span>
+            {levelPills}
+          </div>
+          <strong>{question.prompt}</strong>
+        </div>
+        {choiceList}
+        {question.check_result === "kept" && (
+          <small className="question-bank-kept">Kept by you. The answer check said: {question.check_note}</small>
+        )}
+        {actions}
+      </div>
+    </li>
+  );
+}
+
+// Every question of the topic, whatever made it, and the one place to fix
+// them. "review" lists the ones learners do not get yet, one card per
+// question; "bank" lists the ones they do, one card per concept with its
+// LOTS/HOTS counters. Both follow the Generate tab's board.
+function QuestionBankPanel({
+  view,
+  questionPairings,
+  groups,
+  materialById,
+  busyAction,
+  focus,
+  onEditQuestion,
+  onDeleteQuestion,
+  onReviewQuestion,
+  onKeepQuestion,
+  onCheckQuestion,
+  onCheckAll,
+}) {
+  const [editing, setEditing] = useState(null);
+  const busy = Boolean(busyAction);
+  const held = questionPairings.filter((question) => question.status !== "final");
+  const given = questionPairings.filter((question) => question.status === "final");
+  const knownGroups = new Set(groups.map((group) => Number(group.id)));
+  const elsewhere = given.filter((question) => !knownGroups.has(Number(questionGroupId(question))));
+
+  useEffect(() => {
+    if (!focus?.groupId) return;
+    document.getElementById(`bank-concept-${focus.groupId}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [focus]);
+
+  const row = (question, isHeld) => (
+    <BankQuestionRow
+      key={question.id}
+      question={question}
+      groups={groups}
+      held={isHeld}
+      busy={busy}
+      onEdit={setEditing}
+      onDelete={onDeleteQuestion}
+      onReview={onReviewQuestion}
+      onKeep={onKeepQuestion}
+      onCheck={onCheckQuestion}
+    />
+  );
+
+  const conceptText = (group) => {
+    const representative = (group.learning_objects || []).find(
+      (item) => Number(item.id) === Number(group.versions?.representative_id),
+    ) || group.learning_objects?.[0];
+    const parts = group.versions?.slots?.standard?.objects || [];
+    const material = materialById?.get(Number(representative?.material));
+    return (
+      <div className="question-learning-object-copy">
+        {parts.length > 1
+          ? <BundleParts parts={parts} className="question-learning-object-preview" />
+          : <FormattedLearningObjectContent content={group.versions?.slots?.standard?.text || representative?.content || ""} className="question-learning-object-preview" />}
+        {material && <small>Standard source: {material.filename || material.title}</small>}
+      </div>
+    );
+  };
+
+  const conceptCard = (key, title, questions, group = null) => (
+    <article className="question-learning-object-card" id={group ? `bank-concept-${group.id}` : undefined} key={key}>
+      <div className="question-learning-object-title"><div><strong>{title}</strong></div></div>
+      {group && conceptText(group)}
+      <div className="question-learning-object-questions">
+        <div className="question-bank-head">
+          <h5>{questions.length} question{questions.length === 1 ? "" : "s"}</h5>
+          {group && (
+            <div className="tier-counters">
+              <TierCounter label="LOTS" count={group.question_counts?.LOT || 0} needed={group.question_minimum?.LOT || 0} />
+              <TierCounter label="HOTS" count={group.question_counts?.HOT || 0} needed={group.question_minimum?.HOT || 0} />
+            </div>
+          )}
+        </div>
+        {questions.length ? (
+          <ol>{questions.map((question) => row(question, false))}</ol>
+        ) : (
+          <p className="question-learning-object-empty">No questions for this concept yet.</p>
+        )}
+      </div>
+    </article>
+  );
+
+  return (
+    <div className="question-generation-board">
+      {view === "review" ? (
+        <>
+          <div className="question-generation-board-heading">
+            <div>
+              <span className="connection-eyebrow">Needs review</span>
+              <h4>Questions learners do not get yet</h4>
+              <p>Complete the details, or choose / confirm the concept each one belongs to.</p>
+            </div>
+            {held.some((question) => question.can_check_again) && (
+              <button type="button" className="btn btn-primary" disabled={busy} onClick={onCheckAll}>
+                {busyAction === "question-check-all"
+                  ? "Checking…"
+                  : `Check all again (${held.filter((question) => question.can_check_again).length})`}
+              </button>
+            )}
+          </div>
+          {held.length ? (
+            <div className="question-learning-object-list">
+              {held.map((question) => row(question, true))}
+            </div>
+          ) : (
+            <div className="review-queue-empty">Nothing to review. Every question is ready for learners.</div>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="question-generation-board-heading">
+            <div>
+              <span className="connection-eyebrow">Question bank</span>
+              <h4>Questions learners get</h4>
+              <p>Every concept with its questions and how many LOTS and HOTS it has.</p>
+            </div>
+          </div>
+          <div className="question-learning-object-list">
+            {groups.map((group) => conceptCard(
+              group.id,
+              conceptTitle(group),
+              given
+                .filter((question) => Number(questionGroupId(question)) === Number(group.id))
+                .sort((a, b) => (a.thinking_order || "").localeCompare(b.thinking_order || "") || a.id - b.id),
+              group,
+            ))}
+            {elsewhere.length > 0 && conceptCard("elsewhere", "Other questions", elsewhere)}
+          </div>
+        </>
+      )}
+
+      {editing && (
+        <div className="question-edit-overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setEditing(null); }}>
+          <div className="question-edit-modal" role="dialog" aria-modal="true" aria-labelledby={`question-edit-title-${view}`}>
+            <div className="question-edit-modal-head"><h3 id={`question-edit-title-${view}`}>Edit question</h3></div>
+            <QuestionEditForm question={editing} groups={groups} busy={busy} onCancel={() => setEditing(null)} onSave={async (values) => {
+              if (await onEditQuestion(editing, values)) setEditing(null);
+            }} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ManualQuestionPanel({
   courseId,
   topicId,
@@ -1384,21 +1682,45 @@ function ManualQuestionPanel({
   onCourseChange,
   onError,
   onMessage,
-  lessonMaterials,
-  questionPairings,
-  materialById,
-  busyAction,
-  onEditQuestion,
-  onDeleteQuestion,
+  onOpenBank,
 }) {
   const [uploading, setUploading] = useState(false);
+  const [lastResult, setLastResult] = useState(null);
+  const [questionnaires, setQuestionnaires] = useState([]);
+  const [uploadEvents, setUploadEvents] = useState([]);
+  const [questionnaireToDelete, setQuestionnaireToDelete] = useState(null);
+  const [deletingQuestionnaire, setDeletingQuestionnaire] = useState(false);
+
+  async function loadQuestionnaires() {
+    try {
+      setQuestionnaires(await fetchQuestionnaires(topicId));
+    } catch (err) {
+      onError(err.message);
+    }
+  }
+  useEffect(() => { loadQuestionnaires(); }, [topicId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  async function removeQuestionnaire() {
+    setDeletingQuestionnaire(true);
+    onError("");
+    try {
+      await deleteQuestionnaire(topicId, questionnaireToDelete.id);
+      onResourcesChange(await fetchLearningResources(courseId, topicId));
+      await loadQuestionnaires();
+      setLastResult({ message: `${questionnaireToDelete.name} and its questions were deleted.`, held: false });
+      setQuestionnaireToDelete(null);
+    } catch (err) {
+      onError(err.message);
+    } finally {
+      setDeletingQuestionnaire(false);
+    }
+  }
   const [questionType, setQuestionType] = useState("true_false");
   const [prompt, setPrompt] = useState("");
   const [choices, setChoices] = useState(["", "", "", ""]);
   const [correctAnswer, setCorrectAnswer] = useState("True");
   const [conceptGroupId, setConceptGroupId] = useState("");
   const [saving, setSaving] = useState(false);
-  const [editingQuestion, setEditingQuestion] = useState(null);
   function switchType(type) {
     setQuestionType(type);
     setChoices(["", "", "", ""]);
@@ -1412,14 +1734,39 @@ function ManualQuestionPanel({
     setUploading(true);
     onError("");
     onMessage("");
+    setLastResult(null);
+    setUploadEvents([]);
     try {
       const formData = new FormData();
       formData.append("pdf_file", file);
-      formData.append("title", file.name.replace(/\.pdf$/i, ""));
-      formData.append("outline_node_id", topicId);
-      const updatedCourse = await uploadLearningMaterial(courseId, formData);
-      onCourseChange(updatedCourse);
-      onMessage("Question PDF uploaded and matched against the confirmed concepts.");
+      const started = await uploadQuestionnaire(topicId, formData);
+      await loadQuestionnaires();
+      let result;
+      let seen = 0;
+      let quietSeconds = 0;
+      // The file is read in the background; follow it until it ends, or until
+      // it has said nothing for five minutes.
+      while (quietSeconds < 300) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        result = await fetchQuestionGenerationTrace(started.run_id);
+        const events = result.events || [];
+        quietSeconds = events.length > seen ? 0 : quietSeconds + 1;
+        seen = events.length;
+        setUploadEvents(events.map((item) => ({ ...item, uid: `${started.run_id}:${item.seq}` })));
+        if (["finished", "failed"].includes(result.run.status)) break;
+      }
+      onResourcesChange(await fetchLearningResources(courseId, topicId));
+      await loadQuestionnaires();
+      if (!result || result.run.status === "running") {
+        throw new Error("The questionnaire is still being read. Refresh this page shortly.");
+      }
+      const events = result.events || [];
+      if (result.run.status === "failed") {
+        const failure = [...events].reverse().find((item) => item.event_type === "error");
+        throw new Error(failure?.message || "The questionnaire could not be read.");
+      }
+      const done = events.find((item) => item.event_type === "questionnaire_finished");
+      setLastResult({ message: done?.message || "Questionnaire read.", held: (done?.data?.held || 0) > 0 });
     } catch (err) {
       onError(err.message);
     } finally {
@@ -1432,29 +1779,26 @@ function ManualQuestionPanel({
     setSaving(true);
     onError("");
     onMessage("");
+    setLastResult(null);
     try {
       const finalChoices = questionType === "true_false"
         ? ["True", "False"]
         : choices.map((choice) => choice.trim()).filter(Boolean);
-      const data = await createTopicQuestion(courseId, topicId, {
+      const data = await createTopicQuestion(topicId, {
         prompt: prompt.trim(),
         question_type: questionType,
         choices: finalChoices,
         correct_answer: correctAnswer,
         learning_object_group_id: conceptGroupId || null,
       });
-      onResourcesChange(data.resources);
+      onResourcesChange(await fetchLearningResources(courseId, topicId));
       const updatedCourse = await fetchCourse(courseId);
       onCourseChange(updatedCourse);
       setPrompt("");
       setChoices(["", "", "", ""]);
       setCorrectAnswer(questionType === "true_false" ? "True" : "");
       setConceptGroupId("");
-      onMessage(
-        conceptGroupId
-          ? "Question added and paired with the selected concept."
-          : "Question added and matched with the best available confirmed concept.",
-      );
+      setLastResult({ message: data.outcome.message, held: data.outcome.status !== "paired" });
     } catch (err) {
       onError(err.message);
     } finally {
@@ -1462,206 +1806,222 @@ function ManualQuestionPanel({
     }
   }
 
-  // This panel is the PDF question bank and nothing else. Generated and manual
-  // questions are shown with the concept they belong to, on the generation
-  // board, where they can be judged against the content that produced them.
-  const pdfQuestions = questionPairings.filter(
-    (question) => (question.source_type || "pdf") === "pdf",
-  );
-
   return (
-    <aside className="match-suggestion-panel panel-aside question-tools-panel" aria-labelledby="manual-question-panel-title">
-      {/* Two explicit columns rather than grid-placing the panel's children by
-          selector: the bank is one job and adding a question is the other, and
-          wrapping them says so in the markup instead of depending on which
-          rule happens to win. */}
-      <div className="qt-col qt-col--bank">
-      <section className="saved-question-sidebar" aria-labelledby="saved-question-title">
-        <div className="match-suggestion-heading">
-          <div>
-            <span className="connection-eyebrow">Question bank</span>
-            <h4 id="saved-question-title">Questions from PDFs</h4>
-          </div>
-          <span>{pdfQuestions.length}</span>
-        </div>
-        {!pdfQuestions.length ? <div className="review-queue-empty">No questions were extracted from an uploaded PDF.</div> : (
-          <div className="saved-question-list is-sidebar">
-            {pdfQuestions.map((question) => {
-              const link = question.learning_object_links?.[0];
-              const group = groups.find((item) => Number(item.id) === Number(link?.learning_object_group_id));
-              const material = materialById.get(Number(question.material));
-              const concept = group?.display_title || group?.label || group?.learning_objects?.[0]?.title || link?.learning_object_title || "No concept assigned";
-              return (
-                <article className="saved-question-card" key={question.id}>
-                  <div className="question-review-meta">
-                    <span className={`question-origin-pill is-${question.source_type || "pdf"}`}>
-                      {question.source_type === "manual" ? "Manual" : question.source_type === "generated" ? "Generated" : "PDF"}
-                    </span>
-                    {question.thinking_order && <span className="question-thinking-pill">{question.thinking_order}</span>}
-                    {question.bloom_level && !question.thinking_order && (
-                      <span className="has-tip question-not-served" data-tip={NOT_SERVED_TIP} tabIndex={0}>
-                        Not given to learners
-                      </span>
-                    )}
-                    {question.category && (
-                      <span className={`question-category-pill ${categoryPillClass(question.category)}`}>
-                        {question.category}
-                      </span>
-                    )}
-                  </div>
-                  <strong>{question.prompt}</strong>
-                  <small>{concept}{material?.filename || material?.title ? ` · ${material?.filename || material?.title}` : ""}</small>
-                  {question.validation_status === "needs_review" && <span className="saved-question-warning">Details required</span>}
-                  <div className="saved-question-actions">
-                    <button type="button" className="btn btn-secondary btn-small" disabled={Boolean(busyAction)} onClick={() => setEditingQuestion(question)}>Edit</button>
-                    <button type="button" className="btn btn-danger btn-small" disabled={Boolean(busyAction)} onClick={() => onDeleteQuestion(question)}>Delete</button>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
-      </div>
-
-      <div className="qt-col qt-col--tools">
-      <div className="match-suggestion-heading">
+    <div className="question-generation-board">
+      <div className="question-generation-board-heading">
         <div>
-          <span className="connection-eyebrow">Question tools</span>
-          <h4 id="manual-question-panel-title">Add questions</h4>
+          <span className="connection-eyebrow">Your own questions</span>
+          <h4>Add questions</h4>
+          <p>Upload a questionnaire you already have, or type a question. Each one is checked against the lesson and paired to a concept.</p>
         </div>
       </div>
 
-      <div className="question-source-upload">
-        <p className="question-source-prompt">Did you prepare your questions in a PDF?</p>
-        <label className="question-sidebar-action question-sidebar-upload">
-          <span aria-hidden="true">PDF</span>
-          <strong>{uploading ? "Processing question PDF..." : "Upload question PDF"}</strong>
-          <input
-            type="file"
-            accept=".pdf,application/pdf"
-            hidden
-            disabled={uploading}
-            onChange={handleUpload}
-          />
-        </label>
-      </div>
-
-      <div className="question-source-divider" role="separator">
-        <span>OR</span>
-      </div>
-
-      <form className="question-manual-form" onSubmit={handleSubmit}>
-        <div className="question-type-toggle" role="tablist" aria-label="Question type">
+      {lastResult && (
+        <div className="question-generation-progress question-add-result" role="status">
+          <span>{lastResult.message}</span>
           <button
             type="button"
-            role="tab"
-            aria-selected={questionType === "true_false"}
-            className={questionType === "true_false" ? "is-active" : ""}
-            onClick={() => switchType("true_false")}
+            className="btn btn-secondary btn-small"
+            onClick={() => onOpenBank(lastResult.held ? "review" : "bank")}
           >
-            True/False
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={questionType === "multiple_choice"}
-            className={questionType === "multiple_choice" ? "is-active" : ""}
-            onClick={() => switchType("multiple_choice")}
-          >
-            Multiple choice
+            {lastResult.held ? "Open Needs review" : "Open question bank"}
           </button>
         </div>
+      )}
 
-        <label className="question-manual-field">
-          Question
-          <textarea
-            required
-            rows="3"
-            value={prompt}
-            placeholder="Enter the question"
-            onChange={(event) => setPrompt(event.target.value)}
-          />
-        </label>
-
-        <label className="question-manual-field">
-          Concept to tie to
-          <select
-            value={conceptGroupId}
-            onChange={(event) => setConceptGroupId(event.target.value)}
-          >
-            <option value="">Best available match</option>
-            {groups.map((group) => (
-              <option value={group.id} key={group.id}>
-                {group.display_title || group.label || group.learning_objects?.[0]?.title || "Untitled concept"}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        {questionType === "multiple_choice" && (
-          <div className="question-manual-choice-list">
-            <span>Answer choices</span>
-            {choices.map((choice, index) => (
-              <label key={index}>
-                <span>{String.fromCharCode(65 + index)}</span>
-                <input
-                  required={index < 2}
-                  value={choice}
-                  placeholder={`Choice ${String.fromCharCode(65 + index)}`}
-                  onChange={(event) => {
-                    const next = [...choices];
-                    next[index] = event.target.value;
-                    setChoices(next);
-                    if (correctAnswer === choice) setCorrectAnswer(event.target.value);
-                  }}
-                />
-              </label>
-            ))}
+      <div className="question-learning-object-list">
+        <article className="question-learning-object-card">
+          <div className="question-learning-object-main">
+            <div className="question-learning-object-copy">
+              <div className="question-learning-object-title"><div><strong>Upload a questionnaire</strong></div></div>
+            </div>
+            <label className={`btn btn-primary question-upload-button${uploading ? " is-busy" : ""}`}>
+              {uploading ? "Reading questionnaire…" : "Upload questionnaire PDF"}
+              <input type="file" accept=".pdf,application/pdf" hidden disabled={uploading} onChange={handleUpload} />
+            </label>
           </div>
-        )}
-
-        <label className="question-manual-field">
-          Correct answer
-          <select
-            required
-            value={correctAnswer}
-            onChange={(event) => setCorrectAnswer(event.target.value)}
-          >
-            {questionType === "true_false" ? (
-              <>
-                <option value="True">True</option>
-                <option value="False">False</option>
-              </>
-            ) : (
-              <>
-                <option value="">Select the correct answer</option>
-                {choices.map((choice, index) => (
-                  choice.trim() ? <option value={choice.trim()} key={index}>{String.fromCharCode(65 + index)}. {choice}</option> : null
+          {questionnaires.length > 0 && (
+            <div className="question-learning-object-questions">
+              <h5>Uploaded questionnaires</h5>
+              <ul className="questionnaire-file-list">
+                {questionnaires.map((file) => (
+                  <li key={file.id}>
+                    <div>
+                      <strong>{file.name}</strong>
+                      <small>{file.questions} question{file.questions === 1 ? "" : "s"} in this topic</small>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-small"
+                      disabled={uploading || deletingQuestionnaire}
+                      onClick={() => setQuestionnaireToDelete(file)}
+                    >
+                      Delete questionnaire
+                    </button>
+                  </li>
                 ))}
-              </>
+              </ul>
+            </div>
+          )}
+        </article>
+
+        <article className="question-learning-object-card">
+          <div className="question-learning-object-title"><div><strong>Type a question</strong></div></div>
+          <form className="question-manual-form" onSubmit={handleSubmit}>
+            <div className="question-type-toggle" role="tablist" aria-label="Question type">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={questionType === "true_false"}
+                className={questionType === "true_false" ? "is-active" : ""}
+                onClick={() => switchType("true_false")}
+              >
+                True/False
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={questionType === "multiple_choice"}
+                className={questionType === "multiple_choice" ? "is-active" : ""}
+                onClick={() => switchType("multiple_choice")}
+              >
+                Multiple choice
+              </button>
+            </div>
+
+            <label className="question-manual-field">
+              Question
+              <textarea
+                required
+                rows="3"
+                value={prompt}
+                placeholder="Enter the question"
+                onChange={(event) => setPrompt(event.target.value)}
+              />
+            </label>
+
+            <label className="question-manual-field">
+              Concept to tie to
+              <select
+                value={conceptGroupId}
+                onChange={(event) => setConceptGroupId(event.target.value)}
+              >
+                <option value="">Best available match</option>
+                {groups.map((group) => (
+                  <option value={group.id} key={group.id}>
+                    {group.display_title || group.label || group.learning_objects?.[0]?.title || "Untitled concept"}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {questionType === "multiple_choice" && (
+              <div className="question-manual-choice-list">
+                <span>Answer choices</span>
+                {choices.map((choice, index) => (
+                  <label key={index}>
+                    <span>{String.fromCharCode(65 + index)}</span>
+                    <input
+                      required={index < 2}
+                      value={choice}
+                      placeholder={`Choice ${String.fromCharCode(65 + index)}`}
+                      onChange={(event) => {
+                        const next = [...choices];
+                        next[index] = event.target.value;
+                        setChoices(next);
+                        if (correctAnswer === choice) setCorrectAnswer(event.target.value);
+                      }}
+                    />
+                  </label>
+                ))}
+              </div>
             )}
-          </select>
-        </label>
 
-        <button type="submit" className="btn btn-primary question-manual-submit" disabled={saving}>
-          {saving ? "Adding question..." : "Add question"}
-        </button>
-      </form>
+            <label className="question-manual-field">
+              Correct answer
+              <select
+                required
+                value={correctAnswer}
+                onChange={(event) => setCorrectAnswer(event.target.value)}
+              >
+                {questionType === "true_false" ? (
+                  <>
+                    <option value="True">True</option>
+                    <option value="False">False</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="">Select the correct answer</option>
+                    {choices.map((choice, index) => (
+                      choice.trim() ? <option value={choice.trim()} key={index}>{String.fromCharCode(65 + index)}. {choice}</option> : null
+                    ))}
+                  </>
+                )}
+              </select>
+            </label>
 
-      {editingQuestion && (
-        <div className="question-edit-overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setEditingQuestion(null); }}>
-          <div className="question-edit-modal" role="dialog" aria-modal="true" aria-labelledby="question-edit-title">
-            <div className="question-edit-modal-head"><div><span className="connection-eyebrow">Edit question</span><h3 id="question-edit-title">Question details</h3></div></div>
-            <QuestionEditForm question={editingQuestion} groups={groups} busy={Boolean(busyAction)} onCancel={() => setEditingQuestion(null)} onSave={async (values) => {
-              const saved = await onEditQuestion(editingQuestion, values);
-              if (saved) setEditingQuestion(null);
-            }} />
+            <button type="submit" className="btn btn-primary question-manual-submit" disabled={saving}>
+              {saving ? "Adding question..." : "Add question"}
+            </button>
+          </form>
+        </article>
+      </div>
+
+      {(uploading || uploadEvents.length > 0) && (
+        <RunProgress
+          events={uploadEvents}
+          running={uploading}
+          runningLabel="Reading questionnaire"
+          doneLabel="Questionnaire added"
+          failedLabel="Questionnaire could not be read"
+          unit="question"
+        />
+      )}
+
+      {questionnaireToDelete && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !deletingQuestionnaire) setQuestionnaireToDelete(null);
+          }}
+        >
+          <div className="modal-card delete-material-modal" role="dialog" aria-modal="true" aria-labelledby="delete-questionnaire-title">
+            <div className="delete-modal-heading">
+              <span className="delete-modal-icon" aria-hidden="true">!</span>
+              <div>
+                <h3 id="delete-questionnaire-title">Delete questionnaire?</h3>
+                <p>This action cannot be undone.</p>
+              </div>
+            </div>
+            <div className="delete-material-summary">
+              <strong>{questionnaireToDelete.name}</strong>
+            </div>
+            {questionnaireToDelete.questions > 0 ? (
+              <p>
+                <strong>
+                  {questionnaireToDelete.questions} question{questionnaireToDelete.questions === 1 ? "" : "s"} from
+                  this questionnaire will also be deleted
+                </strong>
+                {questionnaireToDelete.reviewed > 0
+                  ? `, including ${questionnaireToDelete.reviewed} you edited, paired to a concept or kept.`
+                  : "."}
+              </p>
+            ) : (
+              <p>None of its questions are left in this topic.</p>
+            )}
+            <div className="modal-actions">
+              <button type="button" className="btn btn-secondary" disabled={deletingQuestionnaire} onClick={() => setQuestionnaireToDelete(null)}>
+                Keep questionnaire
+              </button>
+              <button type="button" className="btn btn-danger" disabled={deletingQuestionnaire} onClick={removeQuestionnaire}>
+                {deletingQuestionnaire ? "Deleting..." : "Delete questionnaire"}
+              </button>
+            </div>
           </div>
         </div>
       )}
-      </div>
-    </aside>
+    </div>
   );
 }
 
@@ -2077,7 +2437,8 @@ function LearningObjectConnections({
   async function labelQuestions() {
     setLabelling({ running: true, error: "" });
     try {
-      setResources(await labelTopicQuestions(courseId, topicId));
+      await labelTopicQuestions(topicId);
+      setResources(await fetchLearningResources(courseId, topicId));
       setLabelling({ running: false, error: "" });
     } catch (err) {
       setLabelling({ running: false, error: err.message });
@@ -2088,10 +2449,6 @@ function LearningObjectConnections({
       labelQuestions();
     }
   }, [reviewStep, gaps.unlabelledQuestions]); // eslint-disable-line react-hooks/exhaustive-deps
-  const questionReviewQueue = allQuestionPairings.filter((question) => {
-    const status = question.learning_object_links?.[0]?.review_status;
-    return !status || status === "pending_review" || status === "unmatched";
-  });
   const confirmedSourceCount = materials.filter(
     (material) => material.generated_json?.learning_objects_confirmed
       && material.learning_objects?.length,
@@ -2458,28 +2815,22 @@ function LearningObjectConnections({
     });
     try {
       const data = await reviewQuestionPairing(
-        courseId,
         topicId,
         question.id,
         decision,
         learningObjectGroupId,
       );
+      const latest = await fetchLearningResources(courseId, topicId);
       console.info("Response", {
         request_ms: Math.round((performance.now() - startedAt) * 10) / 10,
-        server: data.debug,
-        remaining_question_reviews: (data.question_pairings || []).filter((item) => {
+        outcome: data.outcome,
+        remaining_question_reviews: (latest.question_pairings || []).filter((item) => {
           const status = item.learning_object_links?.[0]?.review_status;
           return !status || status === "pending_review" || status === "unmatched";
         }).length,
       });
-      setResources(data);
-      if (decision === "confirm") {
-        onMessage("Question paired with the suggested concept.");
-      } else if (decision === "change") {
-        onMessage("Question moved to the selected concept.");
-      } else {
-        onMessage("Question left unpaired for the learning-path module.");
-      }
+      setResources(latest);
+      onMessage(data.outcome.message);
       return true;
     } catch (err) {
       console.error("Review failed", {
@@ -2499,9 +2850,58 @@ function LearningObjectConnections({
     onError("");
     onMessage("");
     try {
-      const data = await updateTopicQuestion(courseId, topicId, question.id, values);
-      setResources(data.resources);
-      onMessage("Question updated and LOTS/HOTS classification refreshed.");
+      const data = await updateTopicQuestion(topicId, question.id, values);
+      setResources(await fetchLearningResources(courseId, topicId));
+      onMessage(data.outcome.message);
+      return true;
+    } catch (err) {
+      onError(err.message);
+      return false;
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function checkQuestion(question) {
+    setBusyAction(`question-check-${question.id}`);
+    onError("");
+    onMessage("");
+    try {
+      const data = await checkTopicQuestion(topicId, question.id);
+      setResources(await fetchLearningResources(courseId, topicId));
+      onMessage(data.outcome.message);
+      return true;
+    } catch (err) {
+      onError(err.message);
+      return false;
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function checkAllQuestions() {
+    setBusyAction("question-check-all");
+    onError("");
+    onMessage("");
+    try {
+      const data = await checkAllTopicQuestions(topicId);
+      setResources(await fetchLearningResources(courseId, topicId));
+      onMessage(data.message);
+    } catch (err) {
+      onError(err.message);
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function keepQuestion(question) {
+    setBusyAction(`question-keep-${question.id}`);
+    onError("");
+    onMessage("");
+    try {
+      const data = await keepTopicQuestion(topicId, question.id);
+      setResources(await fetchLearningResources(courseId, topicId));
+      onMessage(data.outcome.message);
       return true;
     } catch (err) {
       onError(err.message);
@@ -2517,7 +2917,8 @@ function LearningObjectConnections({
     onError("");
     onMessage("");
     try {
-      setResources(await deleteTopicQuestion(courseId, topicId, question.id));
+      await deleteTopicQuestion(topicId, question.id);
+      setResources(await fetchLearningResources(courseId, topicId));
       onMessage("Question deleted.");
       return true;
     } catch (err) {
@@ -2757,25 +3158,22 @@ function LearningObjectConnections({
                 (material) => material.generated_json?.learning_objects_confirmed && material.learning_objects?.length,
               ),
             }}
-            manualPanel={(
-              <ManualQuestionPanel
-                courseId={courseId}
-                topicId={topicId}
-                groups={groups}
-                onResourcesChange={setResources}
-                onCourseChange={onCourseChange}
-                onError={onError}
-                onMessage={onMessage}
-                lessonMaterials={materials.filter(
-                  (material) => material.generated_json?.learning_objects_confirmed && material.learning_objects?.length,
-                )}
-                questionPairings={allQuestionPairings}
-                materialById={materialById}
-                busyAction={busyAction}
-                onEditQuestion={editQuestion}
-                onDeleteQuestion={deleteQuestion}
-              />
-            )}
+            manualProps={{
+              courseId,
+              topicId,
+              onResourcesChange: setResources,
+              onCourseChange,
+              onError,
+              onMessage,
+            }}
+            bankProps={{
+              onEditQuestion: editQuestion,
+              onDeleteQuestion: deleteQuestion,
+              onReviewQuestion: reviewQuestion,
+              onKeepQuestion: keepQuestion,
+              onCheckQuestion: checkQuestion,
+              onCheckAll: checkAllQuestions,
+            }}
           />
         </>
       )}
@@ -3197,6 +3595,8 @@ function MaterialCard({ material, courseId, sourceFinalized, onCourseChange, onE
   const [learningObjectToDelete, setLearningObjectToDelete] = useState(null);
 
   const generatedJson = material.generated_json || {};
+  const printedInBank = (material.questions || []).filter((question) => question.in_bank).length;
+  const printedReviewed = (material.questions || []).filter((question) => question.teacher_reviewed).length;
   const isAssessmentDocument = isQuestionMaterial(material);
   const learningObjectsConfirmed = Boolean(generatedJson.learning_objects_confirmed);
   const lessonPlaylist = generatedJson.lesson_playlist || [];
@@ -3391,27 +3791,14 @@ function MaterialCard({ material, courseId, sourceFinalized, onCourseChange, onE
           )}
         </div>
         <div className="question-document-list">
-          {(material.questions || []).map((question, index) => {
-            const link = question.learning_object_links?.[0];
-            const isConfirmed = ["auto_confirmed", "teacher_confirmed"].includes(link?.review_status);
-            const statusLabel = isConfirmed
-              ? "Assigned"
-              : link?.review_status === "pending_review"
-                ? "Needs review"
-                : "Not matched";
-            return (
-              <div className="question-document-row" key={question.id}>
-                <span>{index + 1}</span>
-                <div>
-                  <strong>{question.prompt}</strong>
-                  <small>
-                    {statusLabel}
-                    {link?.learning_object_title ? ` · ${link.learning_object_title}` : ""}
-                  </small>
-                </div>
+          {(material.questions || []).map((question, index) => (
+            <div className="question-document-row" key={question.id}>
+              <span>{index + 1}</span>
+              <div>
+                <strong>{question.prompt}</strong>
               </div>
-            );
-          })}
+            </div>
+          ))}
         </div>
       </article>
     );
@@ -3766,6 +4153,17 @@ function MaterialCard({ material, courseId, sourceFinalized, onCourseChange, onE
               The uploaded PDF, extracted content, learning objects, and generated audio will be
               permanently removed.
             </p>
+            {printedInBank > 0 && (
+              <p>
+                <strong>
+                  {printedInBank} question{printedInBank === 1 ? "" : "s"} printed in this PDF will
+                  also be deleted
+                </strong>
+                {printedReviewed > 0
+                  ? `, including ${printedReviewed} you edited or paired to a concept.`
+                  : "."}
+              </p>
+            )}
             <div className="modal-actions">
               <button
                 type="button"

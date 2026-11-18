@@ -196,15 +196,15 @@ export function deleteLearningObject(courseId, materialId, objectId) {
 
 // Labels (Bloom level, LOTS/HOTS, category) the printed questions in a topic
 // that upload stored without them. Run when the Questions step opens.
-export function labelTopicQuestions(courseId, nodeId) {
-  return request(`/courses/${courseId}/outline-nodes/${nodeId}/label-questions/`, { method: "POST" });
+export function labelTopicQuestions(nodeId) {
+  return request(`/generation/topics/${nodeId}/questions/label/`, { method: "POST" });
 }
 
 // "Keep as is" for a concept whose text changed after its questions were
 // written: the questions stay; only the check moves forward.
-export function keepQuestionBank(courseId, nodeId, groupId) {
+export function keepQuestionBank(nodeId, groupId) {
   return request(
-    `/courses/${courseId}/outline-nodes/${nodeId}/concepts/${groupId}/keep-questions/`,
+    `/generation/topics/${nodeId}/concepts/${groupId}/keep-questions/`,
     { method: "POST" }
   );
 }
@@ -244,14 +244,13 @@ export function finalizeTopicSources(courseId, nodeId) {
 }
 
 export function reviewQuestionPairing(
-  courseId,
   nodeId,
   questionId,
   decision,
   learningObjectGroupId = null
 ) {
   return request(
-    `/courses/${courseId}/outline-nodes/${nodeId}/questions/${questionId}/pairing/`,
+    `/generation/topics/${nodeId}/questions/${questionId}/pairing/`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -265,17 +264,49 @@ export function reviewQuestionPairing(
   );
 }
 
-export function createTopicQuestion(courseId, nodeId, data) {
-  return request(`/courses/${courseId}/outline-nodes/${nodeId}/questions/`, {
+// The questionnaires uploaded to a topic, and deleting one with its questions.
+export function fetchQuestionnaires(nodeId) {
+  return request(`/generation/topics/${nodeId}/questionnaire/`);
+}
+
+export function deleteQuestionnaire(nodeId, fileId) {
+  return request(`/generation/topics/${nodeId}/questionnaire/${fileId}/`, { method: "DELETE" });
+}
+
+// Run the answer check again once the AI service is back: one question, or
+// every question of the topic it could not check.
+export function checkTopicQuestion(nodeId, questionId) {
+  return request(`/generation/topics/${nodeId}/questions/${questionId}/check/`, { method: "POST" });
+}
+
+export function checkAllTopicQuestions(nodeId) {
+  return request(`/generation/topics/${nodeId}/questions/check-all/`, { method: "POST" });
+}
+
+// The teacher keeps a question the answer check held.
+export function keepTopicQuestion(nodeId, questionId) {
+  return request(`/generation/topics/${nodeId}/questions/${questionId}/keep/`, { method: "POST" });
+}
+
+// A teacher's questionnaire PDF: its questions are added to the topic's bank.
+export function uploadQuestionnaire(nodeId, formData) {
+  return request(`/generation/topics/${nodeId}/questionnaire/`, {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export function createTopicQuestion(nodeId, data) {
+  return request(`/generation/topics/${nodeId}/questions/`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
 }
 
-export function deleteTopicQuestion(courseId, nodeId, questionId) {
+export function deleteTopicQuestion(nodeId, questionId) {
   return request(
-    `/courses/${courseId}/outline-nodes/${nodeId}/questions/${questionId}/`,
+    `/generation/topics/${nodeId}/questions/${questionId}/`,
     { method: "DELETE" }
   );
 }
@@ -452,11 +483,8 @@ export function keepVersionText(courseId, nodeId, variantId) {
 }
 
 // Regenerates: the concept's untouched questions are replaced.
-export function startQuestionGeneration(materialId, learningObjectId = null) {
-  const path = learningObjectId
-    ? `/generation/materials/${materialId}/nodes/${learningObjectId}/start/`
-    : `/generation/materials/${materialId}/start/`;
-  return request(path, {
+export function startQuestionGeneration(materialId, learningObjectId) {
+  return request(`/generation/materials/${materialId}/nodes/${learningObjectId}/start/`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: "{}",
@@ -474,9 +502,9 @@ export function startTopicQuestionGeneration(topicId) {
   });
 }
 
-export function updateTopicQuestion(courseId, nodeId, questionId, data) {
+export function updateTopicQuestion(nodeId, questionId, data) {
   return request(
-    `/courses/${courseId}/outline-nodes/${nodeId}/questions/${questionId}/`,
+    `/generation/topics/${nodeId}/questions/${questionId}/`,
     {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -485,25 +513,3 @@ export function updateTopicQuestion(courseId, nodeId, questionId, data) {
   );
 }
 
-
-// The Course path page: outline topics and the cross-topic links between them.
-export function fetchCourseLearningPath(courseId) {
-  return request(`/learning-path/courses/${courseId}/`);
-}
-
-// "approved" accepts a suggestion; "rejected" removes a course link for good.
-export function decideCoursePathLink(courseId, linkId, status) {
-  return request(`/learning-path/courses/${courseId}/links/${linkId}/decision/`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ status }),
-  });
-}
-
-export function restoreCoursePathLinks(courseId, undo) {
-  return request(`/learning-path/courses/${courseId}/links/restore/`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ undo }),
-  });
-}

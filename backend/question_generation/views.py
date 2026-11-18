@@ -3,148 +3,24 @@ import threading
 
 from django.utils import timezone
 from rest_framework import status
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from lessons.models import LearningMaterial
-from lessons.services.audio_generator import mark_material_audio_stale
 from course.version_assignment import assign_group_versions
+from user.permissions import IsTeacherOrAdmin
 
-from .models import GeneratedQuestion, GenerationEvent, GenerationRun, LearnerResponse
-from .serializers import QuestionSerializer
+from .models import GenerationEvent, GenerationRun
 
 logger = logging.getLogger(__name__)
 
 
-class GetQuestionView(APIView):
-    """
-    GET /api/questions/?node_id=<learning_object_id>&thinking_order=LOT&learner_id=learner_123
-
-    Returns an unanswered question for this learner at the requested
-    thinking order (LOT or HOT).
-    """
-    def get(self, request):
-        node_id = request.query_params.get("node_id")
-        thinking_order = request.query_params.get("thinking_order", "LOT")
-        learner_id = request.query_params.get("learner_id")
-
-        if not node_id or not learner_id:
-            return Response(
-                {"error": "node_id and learner_id required"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        answered_ids = LearnerResponse.objects.filter(
-            learner_id=learner_id,
-            question__node_id=node_id,
-        ).values_list("question_id", flat=True)
-
-        question = (
-            GeneratedQuestion.objects
-            .filter(node_id=node_id, thinking_order=thinking_order, status="final")
-            .exclude(id__in=answered_ids)
-            .order_by("?")
-            .first()
-        )
-
-        if not question:
-            return Response(
-                {"message": "No more questions at this thinking order"},
-                status=status.HTTP_404_NOT_FOUND
-            )
-
-        return Response(QuestionSerializer(question).data)
-
-
-class SubmitAnswerView(APIView):
-    """
-    POST /api/questions/submit/
-    Body: {"question_id": 1, "selected_answer": "B", "learner_id": "learner_123"}
-    """
-    def post(self, request):
-        question_id = request.data.get("question_id")
-        selected = request.data.get("selected_answer")
-        learner_id = request.data.get("learner_id")
-
-        if not question_id or selected is None or not learner_id:
-            return Response(
-                {"error": "question_id, selected_answer and learner_id required"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        try:
-            question = GeneratedQuestion.objects.get(id=question_id)
-        except GeneratedQuestion.DoesNotExist:
-            return Response(
-                {"error": "Question not found"},
-                status=status.HTTP_404_NOT_FOUND
-            )
-
-        is_correct = selected == question.correct_answer
-
-        LearnerResponse.objects.create(
-            learner_id=learner_id,
-            question=question,
-            selected_answer=selected,
-            is_correct=is_correct,
-        )
-
-        return Response({
-            "is_correct": is_correct,
-            "correct_answer": question.correct_answer,
-            "explanation": question.explanation,
-        })
-
-
-class QuestionStatsView(APIView):
-    """
-    GET /api/questions/stats/?node_id=<learning_object_id>&learner_id=learner_123
-
-    Per-node progress stats for a learner, broken down by thinking order.
-    """
-    def get(self, request):
-        node_id = request.query_params.get("node_id")
-        learner_id = request.query_params.get("learner_id")
-
-        if not node_id or not learner_id:
-            return Response(
-                {"error": "node_id and learner_id required"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        questions = GeneratedQuestion.objects.filter(node_id=node_id, status="final")
-        responses = LearnerResponse.objects.filter(
-            learner_id=learner_id,
-            question__node_id=node_id,
-        )
-
-        by_thinking_order = {}
-        for order in ("LOT", "HOT"):
-            order_responses = responses.filter(question__thinking_order=order)
-            by_thinking_order[order] = {
-                "total": questions.filter(thinking_order=order).count(),
-                "answered": order_responses.values("question_id").distinct().count(),
-                "correct": order_responses.filter(is_correct=True)
-                    .values("question_id").distinct().count(),
-            }
-
-        return Response({
-            "total": sum(d["total"] for d in by_thinking_order.values()),
-            "answered": sum(d["answered"] for d in by_thinking_order.values()),
-            "correct": sum(d["correct"] for d in by_thinking_order.values()),
-            "by_thinking_order": by_thinking_order,
-        })
-
-
-# ── Generation pipeline (teacher-facing) ──
-
-# If a "running" run has emitted nothing for this long, assume the server
-# restarted mid-run and the thread is gone.
 STALE_RUN_SECONDS = 300
 
 
 def _standard_question_source(node):
-    """Return the sole question source for a concept, or an actionable error."""
+    """The concept's one question source, or an error response."""
     if node.group_id is None:
         return node, ""
     state = assign_group_versions(node.group)
@@ -159,7 +35,7 @@ def _standard_question_source(node):
 
 
 def _event_recorder(run_id):
-    """A trace callback that stores each event under ``run_id``, in order."""
+    """A trace callback that stores each event under run_id."""
     seq_counter = [0]
 
     def on_event(event_type, message, data):
@@ -174,28 +50,22 @@ def _event_recorder(run_id):
     return on_event
 
 
-def _run_pipeline(run_id, material_id, node_ids=None, skip_complete=False, append=False):
-    """Thread target: run the pipeline, streaming trace events to the DB."""
+def _run_pipeline(run_id, node_id, append=False):
+    """Thread target: one concept's generation, traced to the DB."""
     from .services.pipeline import generate_questions_for_material
 
     on_event = _event_recorder(run_id)
 
     try:
         run = GenerationRun.objects.select_related("material").get(id=run_id)
-        material = run.material
-        # questions are saved to the DB per node as the pipeline progresses
         questions = generate_questions_for_material(
-            material,
-            on_event=on_event,
-            node_ids=node_ids,
-            skip_complete=skip_complete or run.node_id is None,
-            append=append,
+            run.material, [node_id], on_event=on_event, append=append,
         )
         on_event("saved", f"Saved {len(questions)} questions to database",
                  {"count": len(questions)})
         GenerationRun.objects.filter(id=run_id).update(
             status="finished", finished_at=timezone.now())
-    except Exception as e:  # noqa: BLE001 — surface anything to the trace
+    except Exception as e:
         logger.exception("[Questions] run %s failed: %s: %s", run_id, type(e).__name__, e)
         on_event("error", f"{type(e).__name__}: {e}", None)
         GenerationRun.objects.filter(id=run_id).update(
@@ -203,13 +73,7 @@ def _run_pipeline(run_id, material_id, node_ids=None, skip_complete=False, appen
 
 
 def _question_run_in_progress():
-    """A 409 response while another question run is live, else None.
-
-    One question run at a time; runs orphaned by a server restart are closed
-    here. Scoped to this kind deliberately: an extraction or publish run is
-    unrelated work, and refusing to generate questions because a PDF is still
-    being read would be a conflict the teacher cannot act on.
-    """
+    """A 409 response while another question run is live, else None."""
     for run in GenerationRun.objects.filter(
         status="running",
         kind=GenerationRun.Kind.QUESTIONS,
@@ -229,7 +93,7 @@ def _question_run_in_progress():
 
 
 def _run_topic_pipeline(run_id, node_ids):
-    """Thread target: fill a topic's concepts in rounds, tracing to the DB."""
+    """Thread target: topic generation in rounds, traced to the DB."""
     from lessons.models import LearningObject
     from .services.pipeline import generate_questions_for_topic
 
@@ -243,7 +107,7 @@ def _run_topic_pipeline(run_id, node_ids):
         on_event("saved", f"Saved {result['added']} questions to database", result)
         GenerationRun.objects.filter(id=run_id).update(
             status="finished", finished_at=timezone.now())
-    except Exception as e:  # noqa: BLE001 -- surface anything to the trace
+    except Exception as e:
         logger.exception("[Questions] run %s failed: %s: %s", run_id, type(e).__name__, e)
         on_event("error", f"{type(e).__name__}: {e}", None)
         GenerationRun.objects.filter(id=run_id).update(
@@ -251,14 +115,7 @@ def _run_topic_pipeline(run_id, node_ids):
 
 
 class StartTopicGenerationView(APIView):
-    """
-    POST /api/generation/topics/<outline_node_id>/start/
-
-    The Questions step's one Generate button: every concept of the topic
-    still short of its minimum LOTS and HOTS is topped up, in rounds, from
-    its Standard version. Concepts already at the minimum are left alone.
-    Runs in the background; poll the trace endpoint.
-    """
+    """POST /api/generation/topics/<id>/start/: top up every short concept in the background."""
     def post(self, request, outline_node_id):
         from lessons.models import LearningObjectGroup, OutlineNode
 
@@ -301,16 +158,8 @@ class StartTopicGenerationView(APIView):
 
 
 class StartGenerationView(APIView):
-    """
-    POST /api/generation/materials/<material_id>/start/
-    Body (optional): {"node_id": <learning_object_id>}
-
-    Teacher-triggered: generate questions for every narrated learning object
-    of a completed material, or for a single learning object when node_id is
-    given. Image objects are valid when their narration has been written.
-    Runs in the background; poll the trace endpoint.
-    """
-    def post(self, request, material_id, node_id=None):
+    """POST /api/generation/materials/<id>/nodes/<id>/start/: generate for one concept."""
+    def post(self, request, material_id, node_id):
         try:
             material = LearningMaterial.objects.get(id=material_id)
         except LearningMaterial.DoesNotExist:
@@ -330,47 +179,23 @@ class StartGenerationView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        node = None
-        requested_node_id = node_id if node_id is not None else request.data.get("node_id")
-        skip_complete = request.data.get("skip_complete", requested_node_id is None) is True
-        # "Generate more": a new batch is added to the concept's questions
-        # instead of replacing the untouched ones.
         append = request.data.get("append") is True
-        if requested_node_id is not None:
-            node = content_nodes.filter(id=requested_node_id).first()
-            if node is None:
-                return Response(
-                    {"error": "Learning object not found for this material "
-                              "(or it has no narration content)"},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
-            standard, standard_error = _standard_question_source(node)
-            if standard_error:
-                return Response({"error": standard_error}, status=status.HTTP_409_CONFLICT)
-            if standard.id != node.id:
-                return Response(
-                    {"error": "Questions can only be generated from this concept's Standard version.",
-                     "standard_learning_object_id": standard.id},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-        else:
-            standard_ids = []
-            seen_groups = set()
-            for candidate in content_nodes.select_related("group"):
-                scope_key = candidate.group_id or f"object:{candidate.id}"
-                if scope_key in seen_groups:
-                    continue
-                seen_groups.add(scope_key)
-                standard, standard_error = _standard_question_source(candidate)
-                if standard_error:
-                    return Response({"error": standard_error}, status=status.HTTP_409_CONFLICT)
-                if standard.material_id == material.id:
-                    standard_ids.append(standard.id)
-            if not standard_ids:
-                return Response(
-                    {"error": "This material contains no Standard learning objects to generate from."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+        node = content_nodes.filter(id=node_id).first()
+        if node is None:
+            return Response(
+                {"error": "Learning object not found for this material "
+                          "(or it has no narration content)"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        standard, standard_error = _standard_question_source(node)
+        if standard_error:
+            return Response({"error": standard_error}, status=status.HTTP_409_CONFLICT)
+        if standard.id != node.id:
+            return Response(
+                {"error": "Questions can only be generated from this concept's Standard version.",
+                 "standard_learning_object_id": standard.id},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         busy = _question_run_in_progress()
         if busy is not None:
@@ -381,149 +206,18 @@ class StartGenerationView(APIView):
         )
         threading.Thread(
             target=_run_pipeline,
-            args=(
-                run.id,
-                material.id,
-                [node.id] if node else standard_ids,
-                skip_complete,
-            ),
+            args=(run.id, node.id),
             kwargs={"append": append},
             daemon=True,
         ).start()
         return Response(
-            {"run_id": run.id, "node_id": node.id if node else None},
+            {"run_id": run.id, "node_id": node.id},
             status=status.HTTP_201_CREATED,
         )
 
 
-class MaterialQuestionsView(APIView):
-    """
-    GET /api/generation/materials/<material_id>/questions/
-
-    Teacher-facing review of the stored question bank, grouped per learning
-    object. Includes correct answers — never expose this to learners.
-    """
-    THINKING_ORDER_RANK = {"LOT": 0, "HOT": 1}
-
-    def get(self, request, material_id):
-        try:
-            material = LearningMaterial.objects.get(id=material_id)
-        except LearningMaterial.DoesNotExist:
-            return Response({"error": "Material not found"},
-                            status=status.HTTP_404_NOT_FOUND)
-
-        nodes = material.learning_objects.exclude(content="").order_by("order", "id")
-        payload = []
-        for node in nodes:
-            questions = sorted(
-                node.generated_questions.filter(status="final"),
-                key=lambda q: (self.THINKING_ORDER_RANK.get(q.thinking_order, 2), q.id),
-            )
-            payload.append({
-                "node_id": node.id,
-                "node_title": node.title,
-                "questions": [
-                    {
-                        "id": q.id,
-                        "question_text": q.question_text,
-                        "question_format": q.question_format,
-                        "choices": q.choices,
-                        "correct_answer": q.correct_answer,
-                        "explanation": q.explanation,
-                        "thinking_order": q.thinking_order,
-                        "bloom_level": q.bloom_level,
-                        "category": q.category,
-                    }
-                    for q in questions
-                ],
-            })
-        return Response(payload)
-
-
-class QuestionDetailView(APIView):
-    """
-    PATCH /api/generation/questions/<question_id>/
-    Body: any of {"question_text", "choices", "correct_answer", "explanation"}
-
-    Teacher review edits to a stored question. DELETE removes the question.
-    NOTE: editing or deleting cascades no learner responses except on delete.
-    """
-    def patch(self, request, question_id):
-        try:
-            question = GeneratedQuestion.objects.get(id=question_id)
-        except GeneratedQuestion.DoesNotExist:
-            return Response({"error": "Question not found"},
-                            status=status.HTTP_404_NOT_FOUND)
-
-        data = request.data
-
-        if "question_text" in data:
-            text = str(data["question_text"]).strip()
-            if not text:
-                return Response({"error": "Question text cannot be blank"},
-                                status=status.HTTP_400_BAD_REQUEST)
-            question.question_text = text
-
-        if "choices" in data:
-            if question.question_format != "MCQ":
-                return Response({"error": "Only MCQ questions have choices"},
-                                status=status.HTTP_400_BAD_REQUEST)
-            choices = data["choices"]
-            if not isinstance(choices, dict) or len(choices) < 2:
-                return Response({"error": "Choices must be an object with at least two options"},
-                                status=status.HTTP_400_BAD_REQUEST)
-            cleaned = {str(k).strip().upper(): str(v).strip() for k, v in choices.items()}
-            if any(not v for v in cleaned.values()):
-                return Response({"error": "Choice text cannot be blank"},
-                                status=status.HTTP_400_BAD_REQUEST)
-            question.choices = cleaned
-
-        if "correct_answer" in data:
-            question.correct_answer = str(data["correct_answer"]).strip()
-
-        if "explanation" in data:
-            question.explanation = str(data["explanation"]).strip()
-
-        if question.question_format == "MCQ":
-            if question.correct_answer not in (question.choices or {}):
-                return Response({"error": "Correct answer must be one of the choice letters"},
-                                status=status.HTTP_400_BAD_REQUEST)
-        elif question.question_format == "TF":
-            question.correct_answer = question.correct_answer.capitalize()
-            if question.correct_answer not in ("True", "False"):
-                return Response({"error": "Correct answer must be True or False"},
-                                status=status.HTTP_400_BAD_REQUEST)
-
-        question.save()
-        mark_material_audio_stale(question.node.material, scope="questions")
-        return Response({
-            "id": question.id,
-            "question_text": question.question_text,
-            "question_format": question.question_format,
-            "choices": question.choices,
-            "correct_answer": question.correct_answer,
-            "explanation": question.explanation,
-            "thinking_order": question.thinking_order,
-            "bloom_level": question.bloom_level,
-            "category": question.category,
-        })
-
-    def delete(self, request, question_id):
-        question = GeneratedQuestion.objects.select_related("node__material").filter(id=question_id).first()
-        if question is None:
-            return Response({"error": "Question not found"},
-                            status=status.HTTP_404_NOT_FOUND)
-        material = question.node.material
-        deleted, _ = GeneratedQuestion.objects.filter(id=question_id).delete()
-        if not deleted:
-            return Response({"error": "Question not found"},
-                            status=status.HTTP_404_NOT_FOUND)
-        mark_material_audio_stale(material, scope="questions")
-        return Response(status=status.HTTP_204_NO_CONTENT)
-
-
 class GenerationRunsView(APIView):
-    """GET /api/generation/runs/?material_id=<id> — recent runs, newest first."""
+    """GET /api/generation/runs/: recent runs, newest first."""
     def get(self, request):
         runs = GenerationRun.objects.select_related("material", "node").order_by("-started_at")
         material_id = request.query_params.get("material_id")
@@ -545,12 +239,7 @@ class GenerationRunsView(APIView):
 
 
 class GenerationTraceView(APIView):
-    """
-    GET /api/generation/runs/<run_id>/events/?after=<seq>
-
-    Returns run status plus events with seq > after (default: all).
-    Poll this with the last seq already received.
-    """
+    """GET /api/generation/runs/<id>/events/?after=<seq>: run status and newer events."""
     def get(self, request, run_id):
         try:
             run = GenerationRun.objects.select_related(
@@ -568,11 +257,9 @@ class GenerationTraceView(APIView):
         return Response({
             "run": {
                 "id": run.id,
-                # Lets one progress dialog label itself for every pipeline.
                 "kind": run.kind,
                 "kind_label": run.get_kind_display(),
                 "material_id": run.material_id,
-                # A publish run covers a topic and has no material.
                 "material_title": run.material.title if run.material_id else None,
                 "node_id": run.node_id,
                 "node_title": run.node.title if run.node else None,
@@ -593,3 +280,241 @@ class GenerationTraceView(APIView):
                 for e in events
             ],
         })
+
+
+def _topic(outline_node_id):
+    from lessons.models import OutlineNode
+
+    return OutlineNode.objects.filter(pk=outline_node_id).first()
+
+
+TOPIC_NOT_FOUND = {"detail": "Topic not found."}
+
+
+def _teacher_question_response(action, outline_node_id, *args, created=False):
+    """Run a teacher's action on a question and answer with the question and what happened to it."""
+    from .services.question_bank import screen_row
+    from .services.teacher_questions import QuestionError
+
+    node = _topic(outline_node_id)
+    if node is None:
+        return Response(TOPIC_NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+    try:
+        result = action(node, *args)
+    except QuestionError as error:
+        return Response({"detail": error.detail, **error.extra}, status=error.status)
+    if result is None:
+        return Response({"deleted": True})
+    question, outcome = result
+    return Response(
+        {"question": screen_row(question), "outcome": outcome},
+        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+    )
+
+
+class TeacherQuestionView(APIView):
+    """POST /api/generation/topics/<id>/questions/: add a question the teacher typed."""
+    permission_classes = [IsTeacherOrAdmin]
+
+    def post(self, request, outline_node_id):
+        from .services.teacher_questions import add_question
+
+        return _teacher_question_response(add_question, outline_node_id, request.data, created=True)
+
+
+class TeacherQuestionEditView(APIView):
+    """PATCH or DELETE /api/generation/topics/<id>/questions/<id>/: edit or delete a question."""
+    permission_classes = [IsTeacherOrAdmin]
+
+    def patch(self, request, outline_node_id, question_id):
+        from .services.teacher_questions import edit_question
+
+        return _teacher_question_response(edit_question, outline_node_id, question_id, request.data)
+
+    def delete(self, request, outline_node_id, question_id):
+        from .services.teacher_questions import delete_question
+
+        return _teacher_question_response(delete_question, outline_node_id, question_id)
+
+
+class QuestionPairingView(APIView):
+    """POST /api/generation/topics/<id>/questions/<id>/pairing/: confirm, change or drop a question's concept."""
+    permission_classes = [IsTeacherOrAdmin]
+
+    def post(self, request, outline_node_id, question_id):
+        from .services.teacher_questions import review_pairing
+
+        return _teacher_question_response(review_pairing, outline_node_id, question_id, request.data)
+
+
+class CheckQuestionView(APIView):
+    """POST /api/generation/topics/<id>/questions/<id>/check/: run the answer check again on one question."""
+    permission_classes = [IsTeacherOrAdmin]
+
+    def post(self, request, outline_node_id, question_id):
+        from .services.teacher_questions import check_again
+
+        return _teacher_question_response(check_again, outline_node_id, question_id)
+
+
+class CheckAllQuestionsView(APIView):
+    """POST /api/generation/topics/<id>/questions/check-all/: run the answer check again on every unchecked question."""
+    permission_classes = [IsTeacherOrAdmin]
+
+    def post(self, request, outline_node_id):
+        from .services.teacher_questions import check_all_again
+
+        node = _topic(outline_node_id)
+        if node is None:
+            return Response(TOPIC_NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+        counts = check_all_again(node)
+        parts = [f'{counts["ready"]} now ready for learners']
+        if counts["held"]:
+            parts.append(f'{counts["held"]} held by the check')
+        if counts["still_unchecked"]:
+            parts.append(f'{counts["still_unchecked"]} still could not be checked; try again later')
+        return Response({**counts, "message": f'Checked {counts["checked"]}: ' + "; ".join(parts) + "."})
+
+
+class KeepQuestionView(APIView):
+    """POST /api/generation/topics/<id>/questions/<id>/keep/: keep a question the answer check held."""
+    permission_classes = [IsTeacherOrAdmin]
+
+    def post(self, request, outline_node_id, question_id):
+        from .services.teacher_questions import keep_anyway
+
+        return _teacher_question_response(keep_anyway, outline_node_id, question_id)
+
+
+def _questionnaire_run_in_progress(node):
+    """The topic's questionnaire run still reading, if any; a run silent for too long is marked failed."""
+    for run in GenerationRun.objects.filter(
+        outline_node=node, kind=GenerationRun.Kind.QUESTIONNAIRE, status="running",
+    ):
+        last_event = run.events.order_by("-seq").first()
+        last_activity = last_event.created_at if last_event else run.started_at
+        if (timezone.now() - last_activity).total_seconds() <= STALE_RUN_SECONDS:
+            return run
+        run.status = "failed"
+        run.finished_at = timezone.now()
+        run.save(update_fields=["status", "finished_at"])
+    return None
+
+
+def _run_questionnaire(run_id, file_id):
+    """Thread target: read one uploaded questionnaire into the bank, traced to the DB."""
+    from .models import QuestionFile
+    from .services.questionnaire import outcome_message, read_questionnaire
+    from .services.teacher_questions import QuestionError
+
+    on_event = _event_recorder(run_id)
+    try:
+        counts = read_questionnaire(QuestionFile.objects.get(pk=file_id), on_event=on_event)
+        message = outcome_message(counts)
+        on_event("questionnaire_finished", message, {**counts, "message": message})
+        GenerationRun.objects.filter(id=run_id).update(status="finished", finished_at=timezone.now())
+    except QuestionError as error:
+        on_event("error", error.detail, None)
+        GenerationRun.objects.filter(id=run_id).update(status="failed", finished_at=timezone.now())
+    except Exception as error:
+        logger.exception("[Questions] questionnaire run %s failed: %s", run_id, error)
+        on_event("error", f"The questionnaire could not be read: {error}", None)
+        GenerationRun.objects.filter(id=run_id).update(status="failed", finished_at=timezone.now())
+
+
+class QuestionnaireUploadView(APIView):
+    """GET or POST /api/generation/topics/<id>/questionnaire/: list the topic's questionnaires, or add the questions in a new one."""
+    permission_classes = [IsTeacherOrAdmin]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def get(self, request, outline_node_id):
+        from .services.questionnaire import topic_questionnaires
+
+        node = _topic(outline_node_id)
+        if node is None:
+            return Response(TOPIC_NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+        return Response(topic_questionnaires(node))
+
+    def post(self, request, outline_node_id):
+        from .services.questionnaire import save_questionnaire
+        from .services.teacher_questions import QuestionError
+
+        node = _topic(outline_node_id)
+        if node is None:
+            return Response(TOPIC_NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+        upload = request.FILES.get("pdf_file")
+        if upload is None:
+            return Response({"detail": "Choose a PDF file to upload."}, status=status.HTTP_400_BAD_REQUEST)
+        busy = _questionnaire_run_in_progress(node)
+        if busy is not None:
+            return Response(
+                {"detail": "Another questionnaire for this topic is still being read.", "run_id": busy.id},
+                status=status.HTTP_409_CONFLICT,
+            )
+        try:
+            question_file = save_questionnaire(node, upload)
+        except QuestionError as error:
+            return Response({"detail": error.detail}, status=error.status)
+        run = GenerationRun.objects.create(outline_node=node, kind=GenerationRun.Kind.QUESTIONNAIRE)
+        threading.Thread(
+            target=_run_questionnaire, args=(run.id, question_file.id), daemon=True,
+        ).start()
+        return Response(
+            {"run_id": run.id, "file_id": question_file.id}, status=status.HTTP_202_ACCEPTED,
+        )
+
+
+class QuestionnaireFileView(APIView):
+    """DELETE /api/generation/topics/<id>/questionnaire/<id>/: delete a questionnaire and its questions."""
+    permission_classes = [IsTeacherOrAdmin]
+
+    def delete(self, request, outline_node_id, file_id):
+        from .services.questionnaire import delete_questionnaire
+        from .services.teacher_questions import QuestionError
+
+        node = _topic(outline_node_id)
+        if node is None:
+            return Response(TOPIC_NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+        try:
+            delete_questionnaire(node, file_id)
+        except QuestionError as error:
+            return Response({"detail": error.detail}, status=error.status)
+        return Response({"deleted": True})
+
+
+class LabelQuestionsView(APIView):
+    """POST /api/generation/topics/<id>/questions/label/: label the printed questions not labelled yet."""
+    permission_classes = [IsTeacherOrAdmin]
+
+    def post(self, request, outline_node_id):
+        from .services.teacher_questions import label_printed
+
+        node = _topic(outline_node_id)
+        if node is None:
+            return Response(TOPIC_NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+        try:
+            labelled = label_printed(node)
+        except Exception as error:
+            logger.exception("[Questions] topic %s  labelling printed questions failed", node.id)
+            return Response(
+                {"detail": f"The printed questions could not be labelled: {error}"},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response({"labelled": labelled})
+
+
+class KeepQuestionsView(APIView):
+    """POST /api/generation/topics/<id>/concepts/<id>/keep-questions/: keep a bank whose concept text changed."""
+    permission_classes = [IsTeacherOrAdmin]
+
+    def post(self, request, outline_node_id, group_id):
+        from lessons.models import LearningObjectGroup
+        from .services.bank_status import keep_bank
+
+        group = LearningObjectGroup.objects.filter(pk=group_id, outline_node_id=outline_node_id).first()
+        if group is None:
+            return Response(
+                {"detail": "Concept not found in this topic."}, status=status.HTTP_404_NOT_FOUND,
+            )
+        keep_bank(group)
+        return Response({"kept": True})

@@ -1,4 +1,3 @@
-import hashlib
 import json
 import logging
 import re
@@ -11,16 +10,9 @@ from config.groq_client import GroqRateLimitError, generate as groq_generate
 
 logger = logging.getLogger(__name__)
 
-QUESTION_GENERATOR_VERSION = 2
-QUESTION_TEMPERATURE = 0.7
-# Room for five questions with explanations per call, plus the reasoning
-# gpt-oss spends from the same budget: a reply cut off mid-question is
-# broken JSON.
-QUESTION_NUM_PREDICT = 3072
-# How many parseable-but-unusable replies to accept before giving up on a
-# call. See the comment in generate_questions: the third attempt almost never
-# rescues one, and each is a full LLM round trip.
-MAX_UNUSABLE_REPLIES = 2
+QUESTION_TEMPERATURE = settings.QUESTION_TEMPERATURE
+QUESTION_NUM_PREDICT = settings.QUESTION_NUM_PREDICT
+MAX_UNUSABLE_REPLIES = settings.QUESTION_MAX_UNUSABLE_REPLIES
 _warm_lock = threading.Lock()
 _warm_model = ""
 _warm_until = 0.0
@@ -30,126 +22,72 @@ def _mark_question_model_warm():
     global _warm_model, _warm_until
     with _warm_lock:
         _warm_model = settings.QUESTION_LLM_MODEL
-        # Slightly shorter than the default Ollama keep-alive so the local
-        # state never intentionally outlives the server-side residency window.
         _warm_until = time.monotonic() + 25 * 60
 
-# ── Prompt templates ──
-# Intentionally SHORT to minimize token usage.
-# Keyed by thinking order, and deliberately phrased in terms of the cognitive
-# work each question demands rather than how "hard" it is. The LLM is never
-# told about Bloom's taxonomy — the classifier assigns the actual level after
-# generation, and these prompts only steer the model toward the right region.
-#
-#   LOT covers remember / understand / apply
-#   HOT covers analyze / evaluate
-#
-# There are no "strict" retry variants any more. LOT and HOT are wide enough
-# that ordinary prompt drift stays inside the intended bucket, so the pipeline
-# no longer regenerates to correct it.
 
-# The grounding rule, shared by both thinking orders. Worded after
-# course/generate_variation.py, which has carried the same prohibition since
-# the version generator was written and does not drift off-source the way
-# this one did. Stated as a prohibition, not an invitation: "answerable from
-# the content" told the model what a good question looks like and left it
-# free to use anything it knew.
 _GROUNDING_RULE = (
     "Use ONLY the facts stated in the content below. Do not add facts, "
     "terms, examples, numbers, causes or categories the content does not "
     "state, even if you know them to be true. If the content does not "
     "settle something, do not ask about it.\n"
-    "Every choice must use words and ideas from the content. A wrong choice "
-    "must be wrong because the content says otherwise, not because it names "
-    "something the lesson never mentions.\n"
-    "Write the question and the correct answer using only words that appear in "
-    "the content below, plus simple question words (what, which, who, why, how, "
-    "when, where). Do not frame the question with phrases the content does not "
-    "use, such as 'according to', 'mentioned' or 'which statement best describes'; "
-    "ask about the content directly.\n"
-    # Learners hear a figure's description; they never see its layout. A
-    # question about which row or column holds what tests the picture, not the
-    # lesson -- and the extracted text has lost the layout, so it cannot be
-    # verified either.
-    "Do not ask about the visual layout of a figure or table, such as rows, "
-    "columns, positions or labels. Ask about what it teaches.\n"
+    "The correct answer must be stated in the content or follow directly "
+    "from it. Every wrong choice must be wrong because the content says "
+    "otherwise.\n"
 )
 
-PROMPT_TEMPLATES = {
-    "LOT": (
-        "You are a quiz maker. Given the content below, generate {count} questions.\n"
-        + _GROUNDING_RULE +
-        "Each question must be answerable DIRECTLY from the content. Ask the learner to "
-        "recall a stated fact, show they understand what a concept means, or use a stated "
-        "rule in a straightforward case.\n"
-        "Do NOT ask the learner to compare two things, weigh trade-offs, judge which "
-        "option is better, or justify a choice.\n\n"
-        "{examples}\n\n"
-        "{format_request}\n\n"
-        "Content:\n{content}\n\n"
-        "{format_instructions}\n\n"
-        "Respond ONLY with valid JSON, no other text. Every question object must\n"
-        "carry a \"format\" field saying which kind it is. Use this exact structure:\n"
-        '{{"questions": [{question_schema}]}}'
+THINKING_LEVELS = {
+    "remember": "Remember: recognize or recall a fact, term or definition the content states (identify, name, define, list).",
+    "understand": (
+        "Understand: show the meaning of what the content states by explaining it, giving or "
+        "recognizing an example, classifying, summarizing, inferring, or comparing two things it describes."
     ),
-    "HOT": (
-        "You are a quiz maker. Given the content below, generate {count} questions.\n"
-        + _GROUNDING_RULE +
-        "Each question must require reasoning BEYOND recall or direct application. Build "
-        "it by asking the learner to combine two or more facts the content states: "
-        "compare two things it describes, work out a cause and effect it implies, or "
-        "judge which of two stated options fits a situation.\n"
-        "The answer must follow from the stated facts. Do not ask about a cause, "
-        "comparison or consequence the content gives you no facts for.\n"
-        "The question must still have ONE defensible correct answer.\n\n"
-        "{examples}\n\n"
-        "{format_request}\n\n"
-        "Content:\n{content}\n\n"
-        "{format_instructions}\n\n"
-        "Respond ONLY with valid JSON, no other text. Every question object must\n"
-        "carry a \"format\" field saying which kind it is. Use this exact structure:\n"
-        '{{"questions": [{question_schema}]}}'
+    "apply": "Apply: use a rule or procedure the content states in a given situation (carry out, use).",
+    "analyze": (
+        "Analyze: break what the content describes into its parts and work out how the parts "
+        "relate to one another or to the whole (differentiate, organize, find the cause)."
+    ),
+    "evaluate": (
+        "Evaluate: judge, against a standard the content states, which option fits or which "
+        "claim is correct (check, critique)."
     ),
 }
 
-# ── Few-shot style examples — small local models drift far less when shown
-# the target cognitive level instead of only being told about it ──
-# Patterns, not questions on a subject: bracketed parts stand for the
-# content's own words, so the examples fit any lesson and pull no topic in.
-# Outside the brackets they use only words the grounding gate never asks the
-# lesson to contain (what, which, why, how, when, more, than ...); an example
-# framed with "explanation best justifies" taught exactly the wording the gate
-# rejects.
-FEW_SHOT_EXAMPLES = {
-    "LOT": (
-        "Examples of the style (patterns only -- fill the brackets with the content's own words):\n"
-        "- What is [a term the content defines]?\n"
-        "- Which [kind of thing the content lists] has [a property the content states]?\n"
-        "- What does [something the content describes] do when [a situation the content states]?"
-    ),
-    "HOT": (
-        "Examples of the style (patterns only -- fill the brackets with the content's own words):\n"
-        "- Why does [something the content describes] [an action the content states] "
-        "when [a condition the content states]?\n"
-        "- Which is more [a quality the content states]: [one thing the content describes] "
-        "or [another thing it describes]? Why?\n"
-        "- If [a condition the content states] were true, what would [something the "
-        "content describes] do?"
-    ),
+TIER_LEVELS = {
+    "LOT": ("remember", "understand", "apply"),
+    "HOT": ("analyze", "evaluate"),
 }
+
+ITEM_RULES = (
+    "- Test one idea per question, and state that idea in the question itself.\n"
+    "- Use the simple words of the content; leave out wording the question does not need.\n"
+    "- Word each question positively; avoid NOT and EXCEPT."
+)
+
+PROMPT_TEMPLATE = (
+    "You are a quiz maker. Given the content below, write {count} questions.\n"
+    + _GROUNDING_RULE +
+    "Write each question at one of these thinking levels, spread across them:\n{levels}\n\n"
+    "Item-writing rules:\n{item_rules}\n\n"
+    "{format_request}\n\n"
+    "Content:\n{content}\n\n"
+    "{format_instructions}\n\n"
+    "Respond ONLY with valid JSON, no other text. Every question object must\n"
+    "carry a \"format\" field saying which kind it is. Use this exact structure:\n"
+    '{{"questions": [{question_schema}]}}'
+)
 
 FORMAT_INSTRUCTIONS = {
     "MCQ": (
-        "Each question must have exactly 4 choices (A, B, C, D). "
-        "Only one choice is correct. Each wrong choice must name a specific "
-        "misconception a learner could hold about THIS content -- something "
-        "the content shows to be wrong. Do not invent an option the lesson "
-        "never mentions: an unfamiliar word is not a distractor, it is a "
-        "giveaway."
+        "Each multiple-choice question has exactly 4 choices (A, B, C, D) and only one "
+        "correct answer. Make every wrong choice plausible: a mistake a learner could make "
+        "about this content. Keep the choices alike in length and grammar, and do not let "
+        "them overlap. Do not use 'all of the above' or 'none of the above'. Do not give the "
+        "answer away with words such as 'always' or 'never', or by repeating words from the question."
     ),
     "TF": (
-        "Each question must be a clear statement that is either True or False. "
-        "Do not make it obvious. Include a brief explanation for the correct answer."
+        "Each true/false item is one statement that the content makes clearly true or clearly "
+        "false. Test one idea per statement, avoid negatives, and avoid words such as 'always', "
+        "'never' or 'all' that give the answer away. Include a brief explanation for the correct answer."
     ),
 }
 
@@ -165,32 +103,11 @@ QUESTION_SCHEMA = {
     ),
 }
 
-# Formats the pipeline can actually assess. An item claiming anything else is
-# dropped rather than coerced -- guessing at what the model meant would put an
-# ungradeable question into the bank.
 SUPPORTED_FORMATS = ("MCQ", "TF")
 
 
-def question_bank_fingerprint(content, distribution):
-    """Identify the exact source and generation contract for a question bank."""
-    payload = {
-        "version": QUESTION_GENERATOR_VERSION,
-        "content": content,
-        "model": settings.QUESTION_LLM_MODEL,
-        "distribution": distribution,
-        "prompts": PROMPT_TEMPLATES,
-        "examples": FEW_SHOT_EXAMPLES,
-        "format_instructions": FORMAT_INSTRUCTIONS,
-        "schemas": QUESTION_SCHEMA,
-        "temperature": QUESTION_TEMPERATURE,
-        "num_predict": QUESTION_NUM_PREDICT,
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def _ollama_metrics(data):
-    """Convert Ollama nanosecond timings into trace-friendly values."""
+    """Ollama's nanosecond timings in trace-friendly units."""
     def milliseconds(name):
         value = data.get(name)
         return round(value / 1_000_000, 1) if isinstance(value, (int, float)) else None
@@ -214,7 +131,7 @@ def _ollama_metrics(data):
 
 
 def _multiple_choice_shape():
-    """One whole multiple-choice item: a stem, four named options, a letter."""
+    """Schema for one multiple-choice item."""
     text = {"type": "string"}
     return {
         "type": "object",
@@ -226,26 +143,15 @@ def _multiple_choice_shape():
                 "properties": {k: text for k in ("A", "B", "C", "D")},
                 "required": ["A", "B", "C", "D"],
             },
-            # Constrained at decode time so an out-of-range answer cannot be
-            # emitted. It does not stop a *wrong* letter -- "D" is legal even
-            # when D says "plasma" -- which is what _validate_question and the
-            # CRAG gate are for.
             "correct_answer": {"type": "string", "enum": ["A", "B", "C", "D"]},
             "explanation": text,
         },
-        # The explanation is required so the model has to state why its answer
-        # follows from the content. A model that cannot write one usually could
-        # not ground the question either.
         "required": ["question", "format", "choices", "correct_answer", "explanation"],
     }
 
 
 def _true_false_shape():
-    """One whole true/false item. It has no ``choices`` field at all.
-
-    Deliberately absent rather than optional: a field the model is never
-    offered is one it cannot fill with null.
-    """
+    """Schema for one true/false item; it has no choices field."""
     text = {"type": "string"}
     return {
         "type": "object",
@@ -260,31 +166,7 @@ def _true_false_shape():
 
 
 def build_response_schema(format_split):
-    """JSON schema handed to Ollama so the response cannot be malformed.
-
-    Ollama compiles this into a grammar that constrains decoding token by
-    token, so the shape is not checked after the fact -- it cannot be written
-    wrong in the first place. That is what lets one call return a mix of
-    multiple-choice and true/false questions.
-
-    Every item must match one *whole* shape, via ``anyOf``. A single merged
-    shape had to leave ``choices`` optional, because a true/false item has
-    none -- and optional told the model it could skip the options. It skipped
-    them every time: measured on concept 532, an MCQ-only call returned three
-    questions and none survived validation, each with ``choices: null``. HOT
-    was the worst hit, being multiple-choice only, so every HOT call produced
-    nothing usable and its questions arrived only as LOT-call output the Bloom
-    classifier happened to relabel.
-
-    Only the requested formats are offered. The model reaches for true/false
-    when left free -- asked for two multiple-choice and one true/false, it
-    returned three true/false -- and a true/false question a learner can guess
-    right half the time is weak evidence of mastery. Pinning the shapes keeps
-    the mix the distribution asked for.
-
-    ``anyOf`` support depends on the model's grammar conversion. Verified on
-    llama3.2:3b; re-test before trusting it on another model.
-    """
+    """Ollama's JSON schema: every item must match one whole requested format."""
     shapes = {"MCQ": _multiple_choice_shape, "TF": _true_false_shape}
     offered = [
         shapes[fmt]() for fmt in SUPPORTED_FORMATS if format_split.get(fmt)
@@ -302,12 +184,7 @@ def build_response_schema(format_split):
 
 
 def _groq_response_schema(format_split):
-    """One strict shape for mixed MCQ/TF batches on Groq.
-
-    Groq rejects the overlapping ``anyOf`` branches in the Ollama schema.
-    A nullable choices object covers both formats; the existing per-format
-    validator still requires four usable choices for each MCQ.
-    """
+    """Groq's strict schema for mixed MCQ/TF batches."""
     offered = [fmt for fmt in SUPPORTED_FORMATS if format_split.get(fmt)] or list(SUPPORTED_FORMATS)
     answers = ["A", "B", "C", "D"] if offered == ["MCQ"] else (
         ["True", "False"] if offered == ["TF"] else ["A", "B", "C", "D", "True", "False"]
@@ -341,7 +218,7 @@ def _groq_response_schema(format_split):
 
 
 def _format_request(format_split):
-    """The human-readable half of the same instruction the schema encodes."""
+    """The prompt line saying how many of each format to write."""
     parts = [
         f"{count} {fmt}" for fmt, count in format_split.items() if count
     ]
@@ -351,21 +228,16 @@ def _format_request(format_split):
 
 
 def _build_prompt(content, thinking_order, format_split, correction=""):
-    """The generation prompt, optionally carrying a corrective retry's feedback.
-
-    ``correction`` is written by the grounding gate (services/grounding.py)
-    when a previous attempt produced questions the source does not support. It
-    goes *after* the content and before the output contract, so the model reads
-    the material first and the specific mistakes to avoid last.
-    """
+    """The generation prompt, with a retry's correction when given."""
     formats = [fmt for fmt in SUPPORTED_FORMATS if format_split.get(fmt)]
-    prompt = PROMPT_TEMPLATES[thinking_order].format(
+    prompt = PROMPT_TEMPLATE.format(
         count=sum(format_split.values()),
         content=content,
+        levels="\n".join(f"- {THINKING_LEVELS[level]}" for level in TIER_LEVELS[thinking_order]),
+        item_rules=ITEM_RULES,
         format_request=_format_request(format_split),
         format_instructions="\n".join(FORMAT_INSTRUCTIONS[fmt] for fmt in formats),
         question_schema=", ".join(QUESTION_SCHEMA[fmt] for fmt in formats),
-        examples=FEW_SHOT_EXAMPLES[thinking_order],
     )
     if correction:
         marker = "\n\nRespond ONLY with valid JSON"
@@ -374,30 +246,13 @@ def _build_prompt(content, thinking_order, format_split, correction=""):
     return prompt
 
 
-# A true/false item is a statement the learner judges, so an open question is
-# not one: "True" answers nothing about "what is the shape of the particles?".
-#
-# Two markers, because neither alone is enough. A trailing question mark is the
-# reliable one -- measured on topic 276, Q108 read "In the arrangement that
-# shows particles close together but able to move, what is the shape of the
-# particles?", whose interrogative sits mid-sentence behind a subordinate
-# clause, so nothing about its first word gives it away. The opener list then
-# catches a stem the model wrote without punctuation.
-#
-# Containing a wh-word is deliberately not a marker: "Water takes the shape of
-# whatever container holds it" is a perfectly good statement.
 _OPEN_QUESTION_OPENERS = (
     "what", "which", "how", "why", "who", "whom", "where", "when",
 )
 
 
 def _validate_question(q, format_type):
-    """Reject a question that is structurally unusable, whatever it says.
-
-    Correctness is not decidable here -- that needs the source text, and is
-    what services/grounding.py does. This checks only what the question
-    itself settles, and normalises ``correct_answer`` in place when it can.
-    """
+    """Reject a structurally unusable question; normalises correct_answer in place."""
     question_text = str(q.get("question") or "").strip()
     if not question_text or "correct_answer" not in q:
         return False
@@ -412,8 +267,6 @@ def _validate_question(q, format_type):
             return False
 
         texts = [str(text).strip() for text in choices.values()]
-        # A blank option is unreadable aloud, and a repeated one means the
-        # learner either cannot be wrong or cannot be right.
         if any(not text for text in texts):
             return False
         if len({text.casefold() for text in texts}) != len(texts):
@@ -424,14 +277,12 @@ def _validate_question(q, format_type):
         if answer in choices:
             q["correct_answer"] = answer
             return True
-        # The model often answers with the choice text instead of the letter.
         for letter, text in choices.items():
             if str(text).strip().casefold() == answer.casefold():
                 q["correct_answer"] = letter
                 return True
         return False
 
-    # TF
     if answer.lower() not in ("true", "false"):
         return False
     if question_text.rstrip().endswith("?"):
@@ -444,14 +295,7 @@ def _validate_question(q, format_type):
 
 
 def _extract_question_objects(text):
-    """Recover individual question objects from text that isn't valid JSON
-    as a whole — e.g. the response got truncated by the token limit mid
-    object, or the model dropped a comma between two objects. Questions sit
-    nested inside {"questions": [...]}, so this records every balanced
-    {...} span at any depth (via a stack, honoring quoted strings) and
-    parses each independently — a truncated or comma-less object simply
-    fails to close or fails to parse, and is skipped without sinking the
-    objects around it."""
+    """Recover the parseable question objects from a broken JSON reply."""
     spans = []
     stack = []
     in_string = False
@@ -486,18 +330,12 @@ def _extract_question_objects(text):
 
 
 def _parse_llm_response(response_text):
-    """
-    Extract JSON from LLM response.
-    Local models are messy — they sometimes wrap JSON in markdown
-    code blocks or add preamble text.
-    """
+    """Parse the model's reply, tolerating code fences and preamble."""
     text = response_text.strip()
 
-    # strip markdown code fences if present
     text = re.sub(r"^```(?:json)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
 
-    # find the outermost JSON object
     match = re.search(r"\{.*\}", text, re.DOTALL)
     if not match:
         raise ValueError(f"No JSON found in LLM response: {text[:200]}")
@@ -520,12 +358,7 @@ def _parse_llm_response(response_text):
 
 
 def _ollama_generate(prompt, schema=None, on_metrics=None, format_split=None, on_rate_limit_wait=None):
-    """Generate questions through the selected LLM provider.
-
-    ``schema`` constrains the reply at decode time. Temperature stays where it
-    was: the schema governs shape, not wording, so lowering it would cost
-    question variety without preventing a single malformed response.
-    """
+    """Call the configured LLM provider and return its reply text."""
     if settings.LLM_PROVIDER == "groq":
         offered = format_split or {"MCQ": 1, "TF": 1}
         raw, metrics = groq_generate(
@@ -540,8 +373,6 @@ def _ollama_generate(prompt, schema=None, on_metrics=None, format_split=None, on
             max_tokens=QUESTION_NUM_PREDICT,
             timeout=settings.OLLAMA_TIMEOUT,
             on_rate_limit_wait=on_rate_limit_wait,
-            # Every item is validated per format after this, so a batch Groq
-            # rejected over one item's shape is checked here, not discarded.
             use_failed_generation=True,
         )
         if on_metrics:
@@ -551,16 +382,12 @@ def _ollama_generate(prompt, schema=None, on_metrics=None, format_split=None, on
     payload = {
         "model": settings.QUESTION_LLM_MODEL,
         "prompt": prompt,
-        # Chunks keep slow CPU generation from looking like an idle HTTP
-        # connection. They are joined before parsing, preserving the API.
         "stream": True,
         "keep_alive": getattr(
             settings, "QUESTION_LLM_KEEP_ALIVE", settings.OLLAMA_KEEP_ALIVE
         ),
         "options": {
             "temperature": QUESTION_TEMPERATURE,
-            # generous ceiling — a batch of MCQs (4 choices + explanation
-            # each) can run past 1000 tokens and get cut off mid-JSON
             "num_predict": QUESTION_NUM_PREDICT,
         },
     }
@@ -593,7 +420,7 @@ def _ollama_generate(prompt, schema=None, on_metrics=None, format_split=None, on
 
 
 def warm_question_model(on_metrics=None):
-    """Load the configured question model without generating lesson content."""
+    """Load the question model before the first real call."""
     if settings.LLM_PROVIDER == "groq":
         metrics = {
             "load_ms": 0.0,
@@ -652,8 +479,6 @@ def warm_question_model(on_metrics=None):
             on_metrics(metrics)
         return metrics
     except (requests.RequestException, ValueError, KeyError) as exc:
-        # Warming is an optimization, never a prerequisite. The real request
-        # remains authoritative and will surface its own failure normally.
         logger.warning("Question model warm-up failed: %s", exc)
         return None
 
@@ -662,42 +487,20 @@ def generate_questions(
     content,
     thinking_order,
     format_split,
-    max_retries=3,
     on_metrics=None,
     on_error=None,
     on_rate_limit_wait=None,
     correction="",
 ):
-    """
-    Generate one thinking order's questions in a single LLM call.
-
-    The returned questions carry no classification — the prompt only steers
-    toward a thinking order, it does not decide one. The Bloom classifier
-    assigns the authoritative label later, in the post-generation pass.
-
-    Args:
-        content:        text content to generate questions from
-        thinking_order: "LOT" or "HOT" — which prompt to steer with
-        format_split:   {"MCQ": 2, "TF": 1} — how many of each kind to ask for
-        max_retries:    retry on JSON parse failures
-        correction:     grounding feedback from a rejected previous attempt,
-                        appended to the prompt (see services/grounding.py)
-
-    Returns:
-        list of question dicts, each labelled with the format it actually is
-    """
+    """One LLM call for one thinking order; returns validated question dicts."""
     prompt = _build_prompt(content, thinking_order, format_split, correction)
     schema = build_response_schema(format_split)
+    logger.debug(
+        "[Questions] PROMPT SENT TO THE LLM (%s, %s):\n%s",
+        thinking_order, " + ".join(f"{n} {fmt}" for fmt, n in format_split.items()), prompt,
+    )
 
-    # A reply that parses but yields nothing usable gets one more try, not the
-    # full budget. Measured on topic 276: 74 calls exhausted all three
-    # attempts with zero JSON parse failures -- the model had written
-    # something structurally unusable every time, and a third round of the
-    # same prompt at the same temperature almost never rescues that. Malformed
-    # JSON keeps the full budget below: that is a transport failure, not the
-    # model being unable to write the question.
-    unusable_replies = 0
-    for attempt in range(max_retries):
+    for attempt in range(MAX_UNUSABLE_REPLIES):
         try:
             raw_text = _ollama_generate(
                 prompt, schema=schema, on_metrics=on_metrics, format_split=format_split,
@@ -707,9 +510,6 @@ def generate_questions(
 
             validated = []
             for q in questions:
-                # The item's own format decides how it is validated. Asking for
-                # two MCQs and being handed a usable true/false question is not
-                # a failure -- the split is a request, not a contract.
                 fmt = str(q.get("format") or "").upper()
                 if fmt not in SUPPORTED_FORMATS:
                     continue
@@ -721,15 +521,12 @@ def generate_questions(
             if validated:
                 return validated
 
-            unusable_replies += 1
             logger.warning(
                 "[Questions] model reply had no usable questions (attempt %s of %s)",
-                attempt + 1, max_retries,
+                attempt + 1, MAX_UNUSABLE_REPLIES,
             )
             if on_error:
                 on_error(attempt + 1, "The model returned no structurally usable questions.")
-            if unusable_replies >= MAX_UNUSABLE_REPLIES:
-                break
 
         except GroqRateLimitError as e:
             logger.warning("[Questions] stopped this batch, Groq rate limit: %s", e)
@@ -739,8 +536,7 @@ def generate_questions(
         except (json.JSONDecodeError, ValueError) as e:
             if on_error:
                 on_error(attempt + 1, str(e))
-            logger.warning("[Questions] model reply unusable (attempt %s of %s): %s", attempt + 1, max_retries, e)
-            continue
+            logger.warning("[Questions] model reply unusable (attempt %s of %s): %s", attempt + 1, MAX_UNUSABLE_REPLIES, e)
 
-    logger.warning("[Questions] gave up: no usable questions after %s attempts", max_retries)
+    logger.warning("[Questions] gave up: no usable questions after %s attempts", MAX_UNUSABLE_REPLIES)
     return []

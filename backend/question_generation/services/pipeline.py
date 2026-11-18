@@ -1,8 +1,7 @@
 import logging
-import re
 import sys
+import textwrap
 from collections import Counter
-from math import ceil
 
 from django.conf import settings
 from django.db import transaction
@@ -10,51 +9,29 @@ from django.db.models import Q
 
 from config.console import name
 from .bloom_classifier import BloomClassifier
-from .question_generator import (
-    generate_questions,
-    question_bank_fingerprint,
-    warm_question_model,
-)
+from .question_generator import generate_questions, warm_question_model
 
 logger = logging.getLogger(__name__)
 
-# Windows consoles often default to a legacy codepage (e.g. cp1252) that
-# can't encode the ✓/✗/⊘/→/─/═ symbols this module emits, which would
-# otherwise crash a run the first time one is written. Force UTF-8 output so
-# the trace is reliable regardless of the terminal's codepage.
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError):
         pass
 
-# ── Configuration ──
-# How many questions per thinking order per content node (LearningObject).
-# LOT and HOT are cognitive categories, not difficulty tiers — the counts are
-# equal because neither is "the harder half" of the bank.
-def thinking_order_counts():
-    """Target questions per thinking order, overridable per deployment.
 
-    Read at call time rather than import time so a settings override in a test
-    or a changed .env takes effect without reloading the module.
-    """
-    return {
-        "LOT": int(getattr(settings, "QUESTION_COUNT_LOT", 3)),
-        "HOT": int(getattr(settings, "QUESTION_COUNT_HOT", 3)),
-    }
+def thinking_order_counts():
+    """Target questions per thinking order, read from settings at call time."""
+    return {"LOT": settings.QUESTION_COUNT_LOT, "HOT": settings.QUESTION_COUNT_HOT}
 
 
 def question_minimum():
-    """LOTS and HOTS every concept needs before the Questions step is done."""
-    return {
-        "LOT": int(getattr(settings, "QUESTION_MIN_LOT", 4)),
-        "HOT": int(getattr(settings, "QUESTION_MIN_HOT", 2)),
-    }
+    """LOT and HOT counts every concept needs before the Questions step is done."""
+    return {"LOT": settings.QUESTION_MIN_LOT, "HOT": settings.QUESTION_MIN_HOT}
 
 
 def _split(count, weights):
-    """Divide ``count`` across formats by weight, giving the remainder to the
-    first format so the split always sums back to ``count``."""
+    """Divide count across formats by weight; the remainder goes to the first format."""
     total = sum(weights.values())
     split = {fmt: count * weight // total for fmt, weight in weights.items()}
     first = next(iter(weights))
@@ -62,53 +39,21 @@ def _split(count, weights):
     return {fmt: n for fmt, n in split.items() if n}
 
 
-# How many questions per thinking order per content node (LearningObject).
-# LOT and HOT are cognitive categories, not difficulty tiers -- the counts are
-# equal because neither is "the harder half" of the bank.
-#
-# Each thinking order is ONE LLM call. The format split is requested inside
-# that call rather than split across calls: multiple-choice and true/false
-# questions come back in the same structured response, so LOT no longer costs
-# two round trips. The split is stated explicitly because true/false is much
-# cheaper for the model to produce, and left to itself the bank drifts toward
-# it -- and a true/false question a learner can guess right half the time is
-# weak evidence of mastery.
 _COUNTS = thinking_order_counts()
+_FORMAT_WEIGHTS = {"MCQ": settings.QUESTION_FORMAT_WEIGHT_MCQ, "TF": settings.QUESTION_FORMAT_WEIGHT_TF}
 QUESTION_DISTRIBUTION = {
     "LOT": {
         "count": _COUNTS["LOT"],
-        "format_split": _split(_COUNTS["LOT"], {"MCQ": 2, "TF": 1}),
+        "format_split": _split(_COUNTS["LOT"], _FORMAT_WEIGHTS),
     },
     "HOT": {
         "count": _COUNTS["HOT"],
-        # Multiple-choice only left HOT hostage to one format: when MCQ
-        # generation broke, every HOT call produced nothing and the bucket was
-        # filled by accident, from LOT output the Bloom classifier relabelled.
-        # It stays majority multiple-choice -- a true/false question a learner
-        # can guess right half the time is weak evidence of mastery -- but it
-        # now has somewhere to fall back to.
-        "format_split": _split(_COUNTS["HOT"], {"MCQ": 2, "TF": 1}),
+        "format_split": _split(_COUNTS["HOT"], _FORMAT_WEIGHTS),
     },
 }
-# Per node: one call per thinking order, 3 LOT + 3 HOT = 6 questions
 
-# Ask for more than the target in the one generation pass, so classification
-# drift still leaves enough in each bucket. This is what replaced the old
-# multi-round rebalancing: overgenerating inside the SAME set of LLM calls is
-# far cheaper than issuing extra calls to correct a shortfall afterwards.
-OVERGENERATION_FACTOR = max(
-    1.0,
-    float(getattr(settings, "QUESTION_OVERGENERATION_FACTOR", 1.0)),
-)
-
-# Bloom levels the classifier may return but that MCQ/TF cannot assess.
-# "create" questions (design/construct/compose a novel artifact) have no
-# single gradeable answer, so they are dropped during post-processing.
-# The trained model still predicts "create" — the exclusion is ours, applied
-# at the application level, and the model is deliberately left alone.
 UNASSESSABLE_BLOOM_LEVELS = {"create"}
 
-# loaded once per process — reloading RoBERTa on every run costs ~10s
 _classifier_cache = None
 
 
@@ -120,49 +65,24 @@ def _get_classifier():
 
 
 def concept_name(node):
-    """What a run is about: the concept, not the object its bank is filed under.
-
-    A concept's questions are written from every object of its Standard version
-    and filed under the first one, so naming that object ("Shape") read as if
-    only it had been used.
-    """
+    """The concept's name, for trace lines."""
     group = getattr(node, "group", None)
     return (group.label if group is not None and group.label else node.title) or "Untitled concept"
 
 
 def _emit(on_event, event_type, message, **data):
-    """Send a trace event to the optional callback. No-op when tracing is off."""
+    """Send a trace event to on_event, if one was given."""
     if on_event:
         on_event(event_type, message, data or None)
 
 
-def _dedup_key(question_text):
-    """Normalized form used to spot two questions that only differ cosmetically.
-
-    Lowercased, punctuation dropped and whitespace collapsed, so
-    "What is matter?" and "what is  matter" collide.
-    """
-    text = (question_text or "").lower()
-    text = re.sub(r"[^a-z0-9\s]", "", text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-# ── Trace printing ──
-
 def _print_node_summary(node, kept, rejected):
-    """One line per node. The per-question detail sits at debug level.
-
-    This used to be an eight-line block framed by dividers, per node -- which
-    for a 33-node material buried the one thing a reader wants from a trace:
-    where it is now, and whether it is still moving.
-    """
-    from lessons.services.question_workflow import concept_tier_counts
+    """One summary line per concept, judged against the minimum."""
+    from .question_bank import tier_counts
 
     added = Counter(q.thinking_order for q in kept)
     breakdown = ", ".join(f"{added.get(order, 0)} {order}" for order in QUESTION_DISTRIBUTION)
-    # Judged on the concept's whole bank against the minimum: this run's own
-    # output against its request said "short" for concepts that were not.
-    have = concept_tier_counts(node)
+    have = tier_counts(node)
     minimum = question_minimum()
     short = [
         f"{order} {have[order]} of {minimum[order]}"
@@ -189,36 +109,24 @@ def _print_material_summary(material, node_count, all_questions, stats):
     )
 
 
+def _object_text(item):
+    """An object's text, with a definition the extractor split from its term joined back to the term."""
+    content = (item.content or "").strip()
+    title = (item.title or "").strip()
+    if title and content[:1].islower():
+        return f"{title} {content}"
+    return content
+
+
 def concept_source_text(node):
-    """The text a concept's questions are written from: every telling of it.
-
-    A concept holds one bundle per PDF, and the adaptive engine serves those
-    bundles as the Standard, Simplified and Elaborated versions of one concept.
-    A learner escalated to Elaborated hears another PDF's wording, so a bank
-    written from the Standard bundle alone asks about text that learner was
-    never read.
-
-    It also starves the higher-order half of the bank. A HOT question has to
-    combine two or more stated facts; measured on topic 276, the Standard
-    bundle for "Solid" is 32 words and often does not hold two, so the model
-    supplied the second from its own knowledge. Every telling together is
-    220 words of the same concept -- more facts, no change of subject.
-    """
+    """Every telling of the concept, Standard first: the text its questions are written from."""
     from course.version_assignment import bundle_roles, standard_material_id
-    from lessons.services.concept_bundles import (
-        bundle_text,
-        bundles_for_group,
-        material_order,
-    )
+    from lessons.services.concept_bundles import bundles_for_group, material_order
 
     if node.group_id is None:
-        return node.content or ""
+        return _object_text(node)
 
     group = node.group
-    # Blank-content objects are dropped, matching what version_bundles saw
-    # through _eligible_bundles. Without this a whitespace-only sibling passes
-    # the membership test below, reads the whole concept as its own source and
-    # generates a second, identical bank.
     bundles = {
         material_id: kept
         for material_id, objects in bundles_for_group(group).items()
@@ -226,11 +134,9 @@ def concept_source_text(node):
     }
     standard_id = standard_material_id(group)
     if not any(item.id == node.id for item in bundles.get(standard_id) or []):
-        return node.content or ""
+        return _object_text(node)
 
     roles = bundle_roles(group)
-    # The Standard telling leads, then the rest in upload order, so the model
-    # reads the concept the way the topic teaches it.
     rank = {
         material_id: index
         for index, material_id in enumerate(material_order(group.outline_node))
@@ -245,23 +151,11 @@ def concept_source_text(node):
         if material_id != standard_id and material_id not in roles:
             continue
         objects.extend(bundles.get(material_id) or [])
-    return bundle_text(objects) or (node.content or "")
+    return "\n".join(text for item in objects if (text := _object_text(item))) or _object_text(node)
 
 
 def _is_concept_source(node):
-    """Whether ``node`` is the one object of its concept that generates.
-
-    A concept owns exactly one bank and it belongs to the Standard bundle's
-    lead -- ``finalize_node_questions`` deletes every other bank in the group
-    as soon as that lead finalizes. So an object from another PDF's telling
-    is not merely redundant: its bank is already condemned when it is made.
-    Measured on topic 276, that was 22 of 42 objects and 52% of a 117-minute
-    run, spent on questions nothing would ever read.
-
-    Two cases still generate from their own text, because no one else will
-    speak for them: an object in no group at all, and one whose group has no
-    Standard bundle to own it.
-    """
+    """Whether node is the one object of its concept that generates questions."""
     if node.group_id is None:
         return True
     from course.version_assignment import version_bundles
@@ -276,38 +170,20 @@ def _is_concept_source(node):
     return lead is not None and lead.id == node.id
 
 
-# ── Phase 1: generation (LLM) ──
-
 def _draft_questions_for_node(
     node,
     classifier,
     on_event=None,
-    generation_fingerprint="",
     correction="",
     orders=None,
 ):
-    """Run every LLM call for one node and persist the results as drafts.
-
-    Nothing is classified, deduplicated or trimmed here — the questions go
-    to the database exactly as the LLM produced them (after structural
-    validation), so a crash later in the run cannot lose generated work.
-
-    ``orders`` limits the calls to those thinking orders; a top-up asks only
-    for the ones the concept is short of.
-    """
+    """Run the LLM calls for one concept and save the replies as drafts."""
     from question_generation.models import GeneratedQuestion
 
-    draft_rows = GeneratedQuestion.objects.filter(node=node, status="draft")
-    # A changed source, model, prompt, or generation contract invalidates old
-    # partial work. Matching fingerprints are safe to resume.
-    draft_rows.exclude(generation_fingerprint=generation_fingerprint).delete()
     resumed = list(
-        draft_rows.filter(generation_fingerprint=generation_fingerprint).order_by("id")
+        GeneratedQuestion.objects.filter(node=node, status="draft").order_by("id")
     )
 
-    # Drafts created before resumable generation did not record which request
-    # produced them. Classify those once so an in-progress bank can still
-    # receive credit on its first retry after this upgrade.
     inferred = []
     for draft in resumed:
         if draft.thinking_order:
@@ -341,12 +217,7 @@ def _draft_questions_for_node(
     for thinking_order, config in QUESTION_DISTRIBUTION.items():
         if orders is not None and thinking_order not in orders:
             continue
-        # Pad each format so classification drift still leaves enough in the
-        # bucket, then ask for the whole mix in one call.
-        targets = {
-            fmt: max(1, ceil(n * OVERGENERATION_FACTOR))
-            for fmt, n in config["format_split"].items()
-        }
+        targets = config["format_split"]
         padded = {
             fmt: target - resumed_counts.get((thinking_order, fmt), 0)
             for fmt, target in targets.items()
@@ -419,12 +290,8 @@ def _draft_questions_for_node(
                 choices=q.get("choices"),
                 correct_answer=q["correct_answer"],
                 explanation=q.get("explanation", ""),
-                # While this row is a draft, this is the generation request
-                # that produced it. Finalization replaces it with the Bloom
-                # classifier's authoritative result.
                 thinking_order=thinking_order,
                 status="draft",
-                generation_fingerprint=generation_fingerprint,
             )
             for q in questions
         ]
@@ -442,30 +309,16 @@ def _draft_questions_for_node(
     return drafted
 
 
-# ── Phase 1b: grounding gate (corrective RAG) ──
-
 def _log_check(result):
-    """The checker's verdict and the passages it read, under the draft's line."""
+    """Log the checker's verdict under the draft's line."""
     if result["reason"]:
         logger.debug("      verdict: %s -- %s", result["verdict"], result["reason"])
     else:
         logger.debug("      verdict: %s", result["verdict"])
-    for hit in result["retrieved"]:
-        logger.debug('      %.2f  PDF %s  "%s..."', hit["score"], hit["material_id"], hit["preview"])
 
 
-def _validate_drafts_for_node(node, index, on_event=None, stats=None):
-    """Check every draft against the topic's source text; delete what fails.
-
-    Returns ``(surviving_count, failures)`` where each failure is
-    ``(question_text, reason)`` — the material a corrective retry needs to
-    tell the model what not to repeat.
-
-    Deleting rather than flagging is deliberate. A draft the source does not
-    support has no downstream use: the classifier would happily assign it a
-    Bloom level, and a teacher reviewing forty questions cannot be the thing
-    that catches a wrong answer key. See services/grounding.py.
-    """
+def _validate_drafts_for_node(node, on_event=None, stats=None):
+    """Check every draft against the concept's own text and delete failures; returns (kept, failures)."""
     from question_generation.models import GeneratedQuestion
     from .grounding import verify
 
@@ -475,12 +328,16 @@ def _validate_drafts_for_node(node, index, on_event=None, stats=None):
     if not drafts:
         return 0, []
 
+    source = {"concept": concept_name(node), "text": concept_source_text(node)}
+    logger.debug('  checked against "%s": "%s..."', source["concept"], source["text"][:200])
     failures, reject_ids, unverified = [], [], 0
     for draft in drafts:
-        result = verify(draft, index)
-        if result["stage"] in ("retrieval_unavailable", "judge_unavailable"):
+        result = verify(draft, source)
+        if result["stage"] in ("source_missing", "judge_unavailable"):
             unverified += 1
         if result["passed"]:
+            draft.check_result = result["verdict"]
+            draft.save(update_fields=["check_result"])
             logger.debug('  ✓ grounded — "%s"', draft.question_text)
             _log_check(result)
             continue
@@ -492,7 +349,7 @@ def _validate_drafts_for_node(node, index, on_event=None, stats=None):
             on_event, "question_ungrounded", draft.question_text,
             reason=result["reason"], stage=result["stage"],
             verdict=result["verdict"], node_id=node.id,
-            retrieved=result["retrieved"],
+            source=result["source"],
         )
 
     if reject_ids:
@@ -511,46 +368,8 @@ def _validate_drafts_for_node(node, index, on_event=None, stats=None):
     return surviving, failures
 
 
-def _bank_is_short(node, orders=None):
-    """True while this node's surviving drafts cannot fill the quota.
-
-    Measured on drafts rather than final rows because the gate runs before
-    classification: a thinking order is judged by what was *requested* of it,
-    which is what the draft still carries at this point.
-    """
-    from question_generation.models import GeneratedQuestion
-
-    counts = Counter(
-        GeneratedQuestion.objects.filter(node=node, status="draft")
-        .values_list("thinking_order", flat=True)
-    )
-    return any(
-        counts.get(order, 0) < config["count"]
-        for order, config in QUESTION_DISTRIBUTION.items()
-        if orders is None or order in orders
-    )
-
-
-# ── Phase 2: post-processing (deterministic, no LLM) ──
-
 def finalize_node_questions(node, classifier, on_event=None, stats=None, append=False, caps=None):
-    """Classify, deduplicate and trim one node's drafts, then promote them.
-
-    Runs entirely over rows already in the database and needs no LLM. The
-    order matters: deduplicate first (so identical text isn't classified
-    twice), then classify, then drop unassessable levels, then trim to quota.
-
-    The promotion is atomic — the previous run's final questions survive
-    until the moment this node's replacements are ready, so an interrupted
-    run never leaves a node with no questions.
-
-    ``caps`` is how many of each thinking order this run may keep; a top-up
-    passes what is left below the target after the concept's existing
-    questions, so it fills a tier instead of piling onto it.
-
-    NOTE: deleting a question cascades to its LearnerResponse rows —
-    regenerating resets learner history for that node's questions.
-    """
+    """Deduplicate, classify, drop "create", trim to quota, then make the drafts final."""
     from question_generation.models import GeneratedQuestion
 
     if caps is None:
@@ -565,17 +384,17 @@ def finalize_node_questions(node, classifier, on_event=None, stats=None, append=
     counts = Counter()
     seen = set()
     duplicates = excluded_create = trimmed = 0
-    if append:
-        # "Generate more" adds to the bank: a draft repeating a question the
-        # concept already has is a duplicate like any other.
-        seen.update(
-            _dedup_key(text) for text in GeneratedQuestion.objects.filter(
-                node=node, status="final",
-            ).values_list("question_text", flat=True)
-        )
+    from lessons.services.question_workflow import question_fingerprint
+    from .question_bank import topic_questions
+
+    taken = topic_questions(node.material.outline_node)
+    if not append:
+        same_concept = Q(node__group_id=node.group_id) if node.group_id else Q(node=node)
+        taken = taken.exclude(same_concept & Q(source="generated", teacher_edited=False))
+    seen.update(question_fingerprint(text) for text in taken.values_list("question_text", flat=True))
 
     for draft in drafts:
-        key = _dedup_key(draft.question_text)
+        key = question_fingerprint(draft.question_text)
         if key in seen:
             duplicates += 1
             reject_ids.append(draft.id)
@@ -611,15 +430,13 @@ def finalize_node_questions(node, classifier, on_event=None, stats=None, append=
         draft.bloom_level = bloom_level
         draft.thinking_order = thinking_order
         draft.category = classification["category"]
-        draft.status = "final"
+        draft.status = "review" if draft.check_result == "unverified" else "final"
         counts[thinking_order] += 1
         keep.append(draft)
         logger.debug(
             '  ✓ %s (%s) — "%s"', thinking_order, bloom_level, draft.question_text
         )
 
-    # A top-up's caps are room left, not a target; its summary line reports
-    # the concept against the minimum instead.
     for thinking_order, cap in ({} if append else caps).items():
         short = cap - counts.get(thinking_order, 0)
         if short > 0:
@@ -630,19 +447,8 @@ def finalize_node_questions(node, classifier, on_event=None, stats=None, append=
             )
 
     with transaction.atomic():
-        # A concept owns one question bank, grounded in its Standard source.
-        # When that bank is regenerated, remove older generated banks attached
-        # to other source objects in the same group.
-        # Questions the teacher edited are kept through a regeneration, next
-        # to the new ones -- an older bank's included, moved to this one.
-        # Only rows generation wrote: a printed or teacher-written question's
-        # learner-facing copy shares this table, and a regeneration used to
-        # delete the ones paired to the concept's other objects.
-        generated = GeneratedQuestion.objects.filter(
-            Q(teacher_question__isnull=True)
-            | Q(teacher_question__source_type="generated")
-        )
-        edited = Q(teacher_question__teacher_edited=True)
+        generated = GeneratedQuestion.objects.filter(source="generated")
+        edited = Q(teacher_edited=True)
         if node.group_id:
             generated.filter(
                 edited, node__group_id=node.group_id, status="final",
@@ -650,51 +456,31 @@ def finalize_node_questions(node, classifier, on_event=None, stats=None, append=
             obsolete = generated.filter(
                 node__group_id=node.group_id,
             ).exclude(node=node).exclude(edited)
-            obsolete_ids = list(obsolete.values_list("id", flat=True))
-            if obsolete_ids:
-                from lessons.models import Question
-                Question.objects.filter(
-                    source_type=Question.SourceType.GENERATED,
-                    adaptive_question_id__in=obsolete_ids,
-                ).delete()
-                obsolete.delete()
+            obsolete.delete()
 
-        # the previous run's questions are replaced only now, once this run
-        # actually has something to replace them with
         replaced, _ = (
             (0, None) if append
-            else generated.filter(node=node, status="final").exclude(edited).delete()
+            else generated.filter(node=node, status__in=("final", "review")).exclude(edited).delete()
         )
         if reject_ids:
             GeneratedQuestion.objects.filter(id__in=reject_ids).delete()
-        # Stamped with the text the bank was written from, so a later change
-        # to the concept shows the bank as out of date. Kept edited questions
-        # join the new bank, so they carry its stamps too.
         from .bank_status import text_fingerprint
         source_stamp = text_fingerprint(concept_source_text(node))
         for question in keep:
             question.source_text_fingerprint = source_stamp
+            question.content_fingerprint = question_fingerprint(question.question_text)
+            question.paired_by = "auto"
         GeneratedQuestion.objects.bulk_update(
-            keep, ["bloom_level", "thinking_order", "category", "status", "source_text_fingerprint"]
+            keep,
+            [
+                "bloom_level", "thinking_order", "category", "status",
+                "source_text_fingerprint", "content_fingerprint", "paired_by",
+            ],
         )
         if keep:
             generated.filter(edited, node=node, status="final").update(
                 source_text_fingerprint=source_stamp,
-                generation_fingerprint=keep[0].generation_fingerprint,
             )
-
-        material = node.material
-        generated_json = material.generated_json or {}
-        if generated_json:
-            generated_json["question_audio_generated"] = False
-            generated_json["audio_playlist_generated"] = False
-            material.generated_json = generated_json
-            material.save(update_fields=["generated_json"])
-
-    # Keep the teacher's Step 2 list and the learner-facing adaptive bank in
-    # one visible workflow. The adaptive rows remain authoritative for play.
-    from lessons.services.question_workflow import mirror_generated_questions
-    mirror_generated_questions(node, keep)
 
     if replaced:
         logger.debug("replaced %s existing rows for node %s", replaced, node.id)
@@ -714,35 +500,11 @@ def generate_questions_for_node(
     classifier,
     on_event=None,
     stats=None,
-    generation_fingerprint="",
-    grounding_index=None,
     append=False,
+    correction="",
 ):
-    """Generate, ground-check and finalize one LearningObject's question bank.
-
-    Three phases. Every LLM call happens first and lands in the database as
-    drafts. The grounding gate then checks each draft against the topic's own
-    source text and deletes what it cannot support, retrying generation with
-    the rejection reasons attached while the bank is short. Finally a single
-    deterministic pass classifies, deduplicates and trims the survivors.
-
-    The corrective loop is bounded by QUESTION_VALIDATION_MAX_RETRIES and
-    stops early once the quota is met, because each pass is a full set of LLM
-    calls. A bank still short after the last pass is accepted as-is, the same
-    way a thinking-order shortfall already is — a thin bank a learner can
-    trust beats a full one it cannot.
-
-    ``grounding_index`` is the topic's retrieval index, built once per run by
-    the caller. Without one the gate is skipped entirely, which keeps direct
-    service and test calls network-free.
-
-    With ``append`` the run is a top-up: it asks only for the thinking
-    orders the concept is short of, and keeps only what fills them. A concept
-    already at its minimum gets no model call at all.
-
-    on_event(event_type, message, data) receives trace events when provided.
-    stats, when given a dict, accumulates run totals for a material summary.
-    """
+    """One round for one concept: draft, check, classify and save; returns (kept, the correction for a next round, how many kept could not be checked)."""
+    from question_generation.models import GeneratedQuestion
     from .grounding import correction_note, enabled
 
     orders = caps = None
@@ -758,40 +520,25 @@ def generate_questions_for_node(
                 f"{concept_name(node)} already meets the minimum",
                 node_id=node.id,
             )
-            return []
+            return [], "", 0
 
-    gate_on = grounding_index is not None and enabled()
-    max_retries = int(getattr(settings, "QUESTION_VALIDATION_MAX_RETRIES", 1))
-    correction, drafted = "", 0
+    GeneratedQuestion.objects.filter(node=node, status="draft").delete()
 
-    for attempt in range(max_retries + 1):
-        drafted += _draft_questions_for_node(
-            node,
-            classifier,
-            on_event=on_event,
-            generation_fingerprint=generation_fingerprint,
-            correction=correction,
-            orders=orders,
-        )
-        if not gate_on:
-            break
-
+    logger.info(
+        "[Questions] CONCEPT: %s  (object %s)\n    REFERENCE CONTENT FOR THE QUESTIONS:\n%s",
+        name(concept_name(node)), node.id, textwrap.indent(concept_source_text(node), "      "),
+    )
+    drafted = _draft_questions_for_node(
+        node, classifier, on_event=on_event, correction=correction, orders=orders,
+    )
+    failures = []
+    if enabled():
         _emit(
             on_event, "grounding_started",
-            f"Checking drafts against the lesson's source text (pass {attempt + 1})",
-            node_id=node.id, attempt=attempt + 1,
+            "Checking drafts against the lesson's source text",
+            node_id=node.id,
         )
-        _surviving, failures = _validate_drafts_for_node(
-            node, grounding_index, on_event=on_event, stats=stats,
-        )
-        if not failures or not _bank_is_short(node, orders) or attempt == max_retries:
-            break
-        correction = correction_note(failures)
-        _emit(
-            on_event, "grounding_retry",
-            f"Regenerating {len(failures)} rejected question(s) with correction feedback",
-            node_id=node.id, attempt=attempt + 1, rejected=len(failures),
-        )
+        _surviving, failures = _validate_drafts_for_node(node, on_event=on_event, stats=stats)
 
     if stats is not None:
         stats["total_drafted"] = stats.get("total_drafted", 0) + drafted
@@ -801,22 +548,23 @@ def generate_questions_for_node(
         f"Classifying and filtering {drafted} draft(s)",
         node_id=node.id, drafted=drafted,
     )
-    return finalize_node_questions(
+    kept = finalize_node_questions(
         node, classifier, on_event=on_event, stats=stats, append=append, caps=caps,
     )
+    unchecked = sum(question.status == "review" for question in kept)
+    return kept, correction_note(failures), unchecked
+
+
+def is_short(node):
+    """True while the concept has fewer LOTS or HOTS questions than the minimum."""
+    return bool(top_up_plan(node)[0])
 
 
 def top_up_plan(node):
-    """What a top-up of ``node``'s concept asks for and may keep.
+    """(orders, caps): the thinking orders a concept lacks and how many more fit."""
+    from .question_bank import tier_counts
 
-    Returns ``(orders, caps)``: the thinking orders below the minimum, and per
-    order how many more fit under the bank's target. Counted from every
-    question that fills the minimum -- generated, the teacher's own, and
-    printed ones the teacher edited and confirmed.
-    """
-    from lessons.services.question_workflow import concept_tier_counts
-
-    have = concept_tier_counts(node)
+    have = tier_counts(node)
     minimum = question_minimum()
     orders = [order for order in QUESTION_DISTRIBUTION if have[order] < minimum[order]]
     caps = {
@@ -826,50 +574,16 @@ def top_up_plan(node):
     return orders, caps
 
 
-def _complete_current_bank(node, fingerprint):
-    """Return a reusable complete bank, or an empty list when regeneration is needed."""
-    final = list(node.generated_questions.filter(status="final").order_by("id"))
-    if not final or any(q.generation_fingerprint != fingerprint for q in final):
-        return []
-    counts = Counter(q.thinking_order for q in final)
-    if any(
-        counts.get(order, 0) < config["count"]
-        for order, config in QUESTION_DISTRIBUTION.items()
-    ):
-        return []
-    return final
-
-
-def generate_questions_for_material(
-    material,
-    on_event=None,
-    node_ids=None,
-    *,
-    skip_complete=False,
-    append=False,
-):
-    """Full pipeline: LearningMaterial → classified questions for its text
-    learning objects, straight from the database (no JSON handoff).
-
-    With node_ids, only those learning objects are (re)generated; other
-    nodes' stored questions are left untouched. Each node is finalized as
-    soon as it finishes, so an interrupted run keeps every completed node's
-    questions."""
-    from question_generation.models import GeneratedQuestion
-
-    nodes_qs = (
+def generate_questions_for_material(material, node_ids, on_event=None, *, append=False):
+    """Generate questions for the given learning objects of one PDF."""
+    candidates = list(
         material.learning_objects
         .exclude(content="")
+        .filter(id__in=node_ids)
         .order_by("order")
     )
-    if node_ids is not None:
-        nodes_qs = nodes_qs.filter(id__in=node_ids)
-    candidates = list(nodes_qs)
     nodes = [node for node in candidates if _is_concept_source(node)]
     if len(nodes) != len(candidates):
-        # Asking for one of these by id generates nothing at all, which used to
-        # happen in silence. Its questions exist -- they are written from the
-        # whole Standard bundle and saved against that bundle's lead.
         logger.info(
             "[Questions] skipping %s learning object(s) taught through another object's "
             "concept bundle; their questions belong to that bundle's lead: %s",
@@ -879,31 +593,15 @@ def generate_questions_for_material(
                 for node in candidates if node not in nodes
             ),
         )
-    fingerprints = {
-        node.id: question_bank_fingerprint(concept_source_text(node), QUESTION_DISTRIBUTION)
-        for node in nodes
-    }
-    reusable = {
-        node.id: _complete_current_bank(node, fingerprints[node.id])
-        for node in nodes
-    } if skip_complete else {}
-    nodes_to_generate = [node for node in nodes if not reusable.get(node.id)]
-    if node_ids is None:
-        # full-material run: drop stale questions on nodes this run will not
-        # touch (e.g. a learning object whose content was emptied since the
-        # last run)
-        GeneratedQuestion.objects.filter(node__material=material).exclude(
-            node__in=nodes).delete()
     logger.info(
-        "[Questions] PDF %s  started: %s concepts to write questions for, %s unchanged and reused",
-        material.id, len(nodes_to_generate), len(nodes) - len(nodes_to_generate),
+        "[Questions] PDF %s  started: %s concept(s) to write questions for",
+        material.id, len(nodes),
     )
     _emit(
         on_event, "material_started",
         f"Generating questions for {len(nodes)} content nodes",
         material_id=material.id, material_title=material.title,
-        node_count=len(nodes), generate_count=len(nodes_to_generate),
-        reuse_count=len(nodes) - len(nodes_to_generate),
+        node_count=len(nodes),
     )
 
     all_questions = []
@@ -914,29 +612,9 @@ def generate_questions_for_material(
         "trimmed": 0,
         "ungrounded": 0,
         "unverified": 0,
-        "reused_nodes": len(nodes) - len(nodes_to_generate),
     }
     classifier = None
-    grounding_index = None
-    if nodes_to_generate:
-        # One index per run, shared by every concept: they all search the same
-        # topic corpus, and embedding the PDFs once per node would dominate the
-        # run. Built before the first LLM call so an unusable index is reported
-        # up front rather than discovered after a node's worth of generation.
-        from .grounding import build_index, enabled as grounding_enabled
-
-        if grounding_enabled() and material.outline_node_id:
-            grounding_index = build_index(material.outline_node)
-            _emit(
-                on_event, "grounding_index_built",
-                f"Indexed {len(grounding_index.chunks)} source passage(s) for validation",
-                material_id=material.id,
-                chunks=len(grounding_index.chunks),
-                searchable=grounding_index.searchable,
-                reason=grounding_index.reason,
-            )
-        # Production background runs always provide the trace callback. Keep
-        # direct service/test calls network-free unless they actually generate.
+    if nodes:
         if on_event:
             _emit(
                 on_event,
@@ -960,38 +638,30 @@ def generate_questions_for_material(
 
     total_nodes = len(nodes)
     for position, node in enumerate(nodes, start=1):
-        cached = reusable.get(node.id)
-        if cached:
-            all_questions.extend(cached)
-            _emit(
-                on_event,
-                "node_skipped",
-                f"Reused unchanged question bank: {concept_name(node)}",
-                node_id=node.id,
-                title=concept_name(node),
-                count=len(cached),
-                index=position,
-                total=total_nodes,
-            )
-            continue
         logger.info("[Questions] (%s/%s) %s  writing questions", position, total_nodes, name(concept_name(node)))
-        # index/total are what let the teacher's dialog draw a real progress
-        # bar. Without them it can only spin, and a spinner cannot tell slow
-        # apart from stuck -- which is the whole complaint about this step.
         _emit(
             on_event, "node_started", f"Generating questions for: {concept_name(node)}",
             node_id=node.id, title=concept_name(node),
             index=position, total=total_nodes,
         )
-        questions = generate_questions_for_node(
-            node,
-            classifier,
-            on_event=on_event,
-            stats=stats,
-            generation_fingerprint=fingerprints[node.id],
-            grounding_index=grounding_index,
-            append=append,
-        )
+        questions, correction = [], ""
+        rounds = settings.QUESTION_GENERATION_ROUNDS
+        for round_number in range(1, rounds + 1):
+            if round_number > 1:
+                if not is_short(node):
+                    break
+                _emit(
+                    on_event, "round_started",
+                    f"Round {round_number} of {rounds}: {concept_name(node)} is still short",
+                    round=round_number, rounds=rounds, total=1,
+                )
+            kept, correction, unchecked = generate_questions_for_node(
+                node, classifier, on_event=on_event, stats=stats,
+                append=append or round_number > 1, correction=correction,
+            )
+            questions.extend(kept)
+            if unchecked:
+                break
         all_questions.extend(questions)
         _emit(
             on_event, "node_finished",
@@ -1008,7 +678,6 @@ def generate_questions_for_material(
         f"Completed {len(all_questions)} questions from {stats['total_drafted']} new drafts",
         total=len(all_questions),
         drafted=stats["total_drafted"],
-        reused_nodes=stats["reused_nodes"],
         excluded_create=stats["excluded_create"],
         duplicates=stats["duplicates"],
         trimmed=stats["trimmed"],
@@ -1020,23 +689,8 @@ def generate_questions_for_material(
     return all_questions
 
 
-def _prepare_generation(outline_node, on_event):
-    """The topic's grounding index, a warm question model and the classifier.
-
-    Built once per run and shared by every concept in it.
-    """
-    from .grounding import build_index, enabled as grounding_enabled
-
-    grounding_index = None
-    if grounding_enabled():
-        grounding_index = build_index(outline_node)
-        _emit(
-            on_event, "grounding_index_built",
-            f"Indexed {len(grounding_index.chunks)} source passage(s) for validation",
-            chunks=len(grounding_index.chunks),
-            searchable=grounding_index.searchable,
-            reason=grounding_index.reason,
-        )
+def _prepare_generation(on_event):
+    """Warm the model and load the classifier."""
     if on_event:
         _emit(
             on_event, "model_warming",
@@ -1048,29 +702,16 @@ def _prepare_generation(outline_node, on_event):
         )
     if _classifier_cache is None:
         _emit(on_event, "classifier_loading", "Loading Bloom's classifier model")
-    return grounding_index, _get_classifier()
+    return _get_classifier()
 
 
 def generate_questions_for_topic(outline_node, nodes, on_event=None, rounds=None):
-    """Fill every concept of a topic to its minimum, in rounds.
+    """Top up every concept of a topic to its minimum, in rounds."""
+    from .question_bank import tier_counts
 
-    ``nodes`` are the concepts' Standard leads, the objects their banks are
-    filed under. Each round tops up only the concepts still short, and only
-    in the thinking orders they lack; a concept that fails is reported and
-    left out of later rounds without stopping the others.
-
-    Returns ``{"added", "still_short", "failed"}``: how many questions were
-    kept, and the concepts left short or failed, by name.
-    """
-    from lessons.services.question_workflow import concept_tier_counts
-
-    rounds = rounds or int(getattr(settings, "QUESTION_GENERATION_ROUNDS", 3))
+    rounds = rounds or settings.QUESTION_GENERATION_ROUNDS
     minimum = question_minimum()
     goal = " + ".join(f"{minimum[order]} {order}" for order in QUESTION_DISTRIBUTION)
-
-    def is_short(node):
-        have = concept_tier_counts(node)
-        return any(have[order] < minimum[order] for order in QUESTION_DISTRIBUTION)
 
     targets = [node for node in nodes if is_short(node)]
     logger.info(
@@ -1084,15 +725,16 @@ def generate_questions_for_topic(outline_node, nodes, on_event=None, rounds=None
     )
     stats = {"total_drafted": 0, "excluded_create": 0, "duplicates": 0, "trimmed": 0,
              "ungrounded": 0, "unverified": 0}
-    added, failed = 0, {}
+    added, failed, corrections, unchecked_nodes = 0, {}, {}, set()
     if targets:
-        grounding_index, classifier = _prepare_generation(outline_node, on_event)
+        classifier = _prepare_generation(on_event)
     for round_number in range(1, rounds + 1):
         if not targets:
             break
         logger.info(
-            "[Questions] round %s of %s: %s concept(s) short of %s",
+            "[Questions] ROUND %s of %s: %s concept(s) short of %s: %s",
             round_number, rounds, len(targets), goal,
+            ", ".join(name(concept_name(node)) for node in targets),
         )
         _emit(
             on_event, "round_started",
@@ -1100,7 +742,7 @@ def generate_questions_for_topic(outline_node, nodes, on_event=None, rounds=None
             round=round_number, rounds=rounds, total=len(targets),
         )
         for position, node in enumerate(targets, start=1):
-            have = concept_tier_counts(node)
+            have = tier_counts(node)
             wanted = [order for order in QUESTION_DISTRIBUTION if have[order] < minimum[order]]
             logger.info(
                 "[Questions] round %s/%s (%s/%s) %s  writing %s questions (has %s)",
@@ -1113,14 +755,14 @@ def generate_questions_for_topic(outline_node, nodes, on_event=None, rounds=None
                 node_id=node.id, title=concept_name(node),
                 index=position, total=len(targets), round=round_number, rounds=rounds,
             )
-            fingerprint = question_bank_fingerprint(concept_source_text(node), QUESTION_DISTRIBUTION)
             try:
-                kept = generate_questions_for_node(
-                    node, classifier, on_event=on_event, stats=stats,
-                    generation_fingerprint=fingerprint,
-                    grounding_index=grounding_index, append=True,
+                kept, corrections[node.id], unchecked = generate_questions_for_node(
+                    node, classifier, on_event=on_event, stats=stats, append=True,
+                    correction=corrections.get(node.id, ""),
                 )
-            except Exception as exc:  # noqa: BLE001 -- one concept must not stop the rest
+                if unchecked:
+                    unchecked_nodes.add(node.id)
+            except Exception as exc:
                 logger.exception("[Questions] %s  failed: %s", name(concept_name(node)), exc)
                 failed[node.id] = f"{concept_name(node)}: {exc}"
                 _emit(
@@ -1136,9 +778,12 @@ def generate_questions_for_topic(outline_node, nodes, on_event=None, rounds=None
                 index=position, total=len(targets), round=round_number, rounds=rounds,
                 by_thinking_order=dict(Counter(q.thinking_order for q in kept)),
             )
-        targets = [node for node in targets if node.id not in failed and is_short(node)]
+        targets = [
+            node for node in targets
+            if node.id not in failed and node.id not in unchecked_nodes and is_short(node)
+        ]
 
-    still_short = [concept_name(node) for node in targets]
+    still_short = [concept_name(node) for node in nodes if node.id not in failed and is_short(node)]
     logger.info(
         "[Questions] topic %s  done: %s questions added from %s drafts; dropped %s not grounded "
         "in the lesson, %s duplicates, %s wrong level, %s extra%s%s",
@@ -1147,10 +792,22 @@ def generate_questions_for_topic(outline_node, nodes, on_event=None, rounds=None
         f"; still short: {', '.join(still_short)}" if still_short else "",
         f"; failed: {len(failed)}" if failed else "",
     )
+    from question_generation.models import GeneratedQuestion
+    unchecked_total = GeneratedQuestion.objects.filter(
+        node__in=nodes, status="review", check_result="unverified",
+    ).count()
+    summary = f"Added {added} questions"
+    if unchecked_total:
+        summary += (
+            f"; {unchecked_total} could not be checked because the AI service was unavailable. "
+            "They are in Needs review: use Check all again"
+        )
     _emit(
-        on_event, "topic_finished",
-        f"Added {added} questions",
+        on_event, "topic_finished", summary,
         added=added, still_short=still_short, failed=list(failed.values()),
-        drafted=stats["total_drafted"], ungrounded=stats["ungrounded"],
+        drafted=stats["total_drafted"], ungrounded=stats["ungrounded"], unchecked=unchecked_total,
     )
-    return {"added": added, "still_short": still_short, "failed": list(failed.values())}
+    return {
+        "added": added, "still_short": still_short, "failed": list(failed.values()),
+        "unchecked": unchecked_total,
+    }
