@@ -47,3 +47,36 @@ class VariationWriterTests(SimpleTestCase):
                 baseline_text="Matter has mass.",
                 target_level="normal",
             )
+
+    @override_settings(
+        ADAPTIVE_VARIANT_LLM_MODEL="test-model",
+        ADAPTIVE_VARIANT_TIMEOUT=10,
+    )
+    @patch("course.generate_variation.groq_generate")
+    def test_shared_object_headings_are_not_repeated_in_generation_input(self, generate):
+        from lessons.services.concept_bundles import bundle_text
+
+        objects = [
+            SimpleNamespace(title="Matter", section_title="Matter", content=content)
+            for content in (
+                "Matter has mass.",
+                "1. Solid keeps its shape.",
+                "2. Liquid flows.",
+                "3. Gas fills its container.",
+            )
+        ]
+        generate.return_value = (
+            json.dumps({"content": "A clearer explanation.", "reason": "Clearer."}), {},
+        )
+        generate_level(
+            concept_label="Matter",
+            baseline_text=bundle_text(objects),
+            target_level="simplified",
+        )
+        payload = json.loads(generate.call_args.args[0].split("\n", 1)[1])
+        self.assertEqual(payload["concept"], "Matter")
+        self.assertEqual(
+            payload["normal_baseline"],
+            "Matter has mass.\n1. Solid keeps its shape.\n2. Liquid flows.\n3. Gas fills its container.",
+        )
+        self.assertTrue(all(item.title == item.section_title == "Matter" for item in objects))

@@ -1,15 +1,20 @@
 const API_BASE = "/api";
 
 async function request(path, options = {}) {
+  const { responseType = "json", ...fetchOptions } = options;
+
   const token = localStorage.getItem("authToken");
-  const headers = new Headers(options.headers || {});
+  const headers = new Headers(fetchOptions.headers || {});
   if (token) {
     headers.set("Authorization", `Token ${token}`);
   }
 
   let response;
   try {
-    response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+    response = await fetch(`${API_BASE}${path}`, {
+      ...fetchOptions,
+      headers,
+    });
   } catch (error) {
     throw new Error(
       "API server unreachable. Start the Django backend at http://127.0.0.1:8000, then try again."
@@ -44,6 +49,11 @@ async function request(path, options = {}) {
   if (response.status === 204) {
     return null;
   }
+
+  if (responseType === "blob") {
+    return response.blob();
+  }
+
   return response.json();
 }
 
@@ -111,6 +121,11 @@ export function fetchCourse(id) {
   return request(`/courses/${id}/`);
 }
 
+export function fetchCourseOutlineTemplate() {
+  return request("/courses/course-outline-template/", {
+    responseType: "blob",
+  });
+}
 export function createCourse(data) {
   const formData = new FormData();
   formData.append("title", data.title);
@@ -173,6 +188,14 @@ export function createLearningObject(courseId, materialId, data) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
+  });
+}
+
+export function reviewMaterialBlock(courseId, materialId, blockId, category) {
+  return request(`/courses/${courseId}/materials/${materialId}/review-block/`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ block_id: blockId, category }),
   });
 }
 
@@ -240,6 +263,22 @@ export function fetchLearningResources(courseId, nodeId) {
 export function finalizeTopicSources(courseId, nodeId) {
   return request(`/courses/${courseId}/outline-nodes/${nodeId}/finalize-sources/`, {
     method: "POST",
+  });
+}
+
+export function moveConceptObject(courseId, nodeId, objectId, targetGroupId) {
+  return request(`/courses/${courseId}/outline-nodes/${nodeId}/connect-learning-objects/`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ learning_object_ids: [objectId], target_group_id: Number(targetGroupId) }),
+  });
+}
+
+export function separateConceptObject(courseId, nodeId, objectId, label) {
+  return request(`/courses/${courseId}/outline-nodes/${nodeId}/separate-learning-object/`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ learning_object_id: objectId, label }),
   });
 }
 

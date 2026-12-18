@@ -1,5 +1,7 @@
 import hashlib
-from unittest.mock import patch
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import Mock, patch
 
 import requests
 from django.core.files.base import ContentFile
@@ -9,17 +11,24 @@ from lessons.models import CourseGroup, LearningMaterial, OutlineNode
 from lessons.services.block_classifier import classify_blocks
 from lessons.services.embedding_service import SBERT_MODEL
 from lessons.services.learning_object_builder import build_learning_objects
-from lessons.services.lesson_pdf_extractor import join_text_lines
+from lessons.services.lesson_pdf_extractor import LessonExtractionPending, join_text_lines
 from lessons.services.lesson_pipeline import (
     LessonPipelineError,
     LessonPipelineUnavailableError,
     _describe_visuals_if_available,
+    _teaching_blocks,
     generate_material_outputs,
 )
 from lessons.features.pdf_processing.use_cases import (
     PdfProcessingUnavailableError,
     upload_learning_material,
 )
+
+
+def classified_fixture(blocks, labels):
+    """Test routing of classifier results, not the trained model's accuracy."""
+    return [{**block, "category": label, "include_in_narration": label == "lesson_content"}
+            for block, label in zip(blocks, labels)]
 
 
 def lesson_blocks():
@@ -50,6 +59,66 @@ def lesson_blocks():
 
 
 class PipelineBlockBoundaryTests(SimpleTestCase):
+    def test_each_heading_replaces_previous_section_even_if_not_narrated(self):
+        blocks = [
+            {"block_id": index, "page": 1, "document_order": index,
+             "text": text, "docling_label": label, "category": category,
+             "include_in_narration": category == "lesson_content"}
+            for index, (text, label, category) in enumerate([
+                ("Types of Computers", "section_header", "lesson_content"),
+                ("Computers come in different sizes.", "text", "lesson_content"),
+                ("Advantages of Data Entering Devices", "section_header", "other"),
+                ("Equipment and implementation cost is low.", "text", "lesson_content"),
+                ("Disadvantages of Data Entering Devices", "section_header", "other"),
+                ("Data entering speed is very low.", "text", "lesson_content"),
+                ("A non-teaching footer.", "text", "other"),
+            ])
+        ]
+
+        with redirect_stdout(StringIO()):
+            objects = build_learning_objects(_teaching_blocks(blocks))
+
+        self.assertEqual([obj["title"] for obj in objects], [
+            "Types of Computers", "Advantages of Data Entering Devices",
+            "Disadvantages of Data Entering Devices",
+        ])
+        self.assertEqual([obj["source_block_ids"] for obj in objects], [[1], [3], [5]])
+
+    def test_missing_headings_keep_unknown_sections_and_preserve_content(self):
+        blocks = [
+            {
+                "block_id": index, "page": 1, "document_order": index,
+                "text": text, "docling_label": "text", "category": "lesson_content",
+            }
+            for index, text in enumerate(("CPU instructions.", "Network cables."))
+        ]
+
+        with redirect_stdout(StringIO()):
+            objects = build_learning_objects(blocks)
+
+        self.assertEqual([obj["title"] for obj in objects], ["Lesson text", "Lesson text"])
+        self.assertEqual([obj["section_title"] for obj in objects], ["", ""])
+        self.assertEqual([obj["content"] for obj in objects], [block["text"] for block in blocks])
+        self.assertEqual([obj["source_block_ids"] for obj in objects], [[0], [1]])
+        self.assertEqual([block["docling_label"] for block in blocks], ["text", "text"])
+
+    def test_detected_heading_applies_only_to_following_content(self):
+        blocks = [
+            {"block_id": 0, "page": 1, "document_order": 0,
+             "text": "Opening paragraph.", "docling_label": "text"},
+            {"block_id": 1, "page": 1, "document_order": 1,
+             "text": "Computer Memory", "docling_label": "section_header"},
+            {"block_id": 2, "page": 1, "document_order": 2,
+             "text": "RAM stores working data.", "docling_label": "text"},
+        ]
+
+        with redirect_stdout(StringIO()):
+            objects = build_learning_objects(blocks)
+
+        self.assertEqual([obj["title"] for obj in objects], ["Lesson text", "Computer Memory"])
+        self.assertEqual([obj["section_title"] for obj in objects], ["", "Computer Memory"])
+        self.assertEqual([obj["source_block_ids"] for obj in objects], [[0], [2]])
+
     @patch("lessons.services.lesson_pipeline.describe_visual_objects")
     def test_groq_ssl_error_only_postpones_image_description(self, describe):
         describe.side_effect = requests.exceptions.SSLError("unexpected EOF")
@@ -59,22 +128,14 @@ class PipelineBlockBoundaryTests(SimpleTestCase):
 
         self.assertIn("pending", warning)
 
-    def test_pdf_line_joining_preserves_numbered_lettered_and_bulleted_items(self):
-        self.assertEqual(
-            join_text_lines([
-                "1. Pollination: Pollen reaches the stigma.",
-                "This may happen with the help of insects.",
-                "2. Fertilization: A pollen tube grows.",
-                "a. First supporting detail",
-                "- Final reminder",
-            ]),
-            "1. Pollination: Pollen reaches the stigma. This may happen with the help of insects.\n"
-            "2. Fertilization: A pollen tube grows.\n"
-            "a. First supporting detail\n"
-            "- Final reminder",
-        )
+    def test_retired_line_joining_directs_callers_to_docling(self):
+        with self.assertWarns(DeprecationWarning):
+            with self.assertRaisesMessage(
+                LessonExtractionPending, "Use extract_lesson_pdf_blocks()",
+            ):
+                join_text_lines(["Legacy PDF line"])
 
-    def test_learning_object_keeps_list_items_from_separate_pdf_blocks(self):
+    def test_separate_pdf_blocks_keep_their_own_learning_objects_and_markers(self):
         blocks = lesson_blocks() + [
             {
                 "block_id": 2,
@@ -100,10 +161,12 @@ class PipelineBlockBoundaryTests(SimpleTestCase):
 
         objects = build_learning_objects(blocks)
 
-        self.assertIn(
-            "\n1. Particles are tightly packed.\n2. Particles vibrate in place.",
-            objects[0]["content"],
+        self.assertEqual(len(objects), 3)
+        self.assertEqual(
+            [item["content"] for item in objects[1:]],
+            ["1. Particles are tightly packed.", "2. Particles vibrate in place."],
         )
+        self.assertEqual([item["source_block_ids"] for item in objects], [[1], [2], [3]])
 
     def test_question_style_heading_starts_section_and_front_matter_is_ignored(self):
         blocks = [
@@ -145,14 +208,15 @@ class PipelineBlockBoundaryTests(SimpleTestCase):
             },
         ]
 
-        classified = classify_blocks(blocks)
+        blocks[2]["docling_label"] = "section_header"
+        classified = classified_fixture(blocks, ["other", "other", "lesson_content", "lesson_content"])
         teaching = [
             block for block in classified
             if block["category"] in {"lesson_content", "needs_review"}
         ]
         objects = build_learning_objects(teaching)
 
-        self.assertEqual(classified[2]["category"], "needs_review")
+        self.assertEqual(classified[2]["category"], "lesson_content")
         self.assertEqual(len(objects), 1)
         self.assertEqual(objects[0]["title"], "What Is Matter?")
         self.assertEqual(
@@ -171,7 +235,17 @@ class PipelineBlockBoundaryTests(SimpleTestCase):
             "line_count": 1,
         }
 
-        self.assertEqual(classify_blocks([block])[0]["category"], "assessment")
+        import numpy as np
+        model = Mock()
+        model.predict.return_value = ["assessment"]
+        model.classes_ = ["assessment", "lesson_content", "other"]
+        model.decision_function.return_value = [[1.0, -0.5, -0.5]]
+        encoder = Mock()
+        encoder.encode.return_value = np.ones((1, 2))
+        with patch("lessons.services.block_classifier._load_classifier", return_value=({"model": model}, encoder)):
+            result = classify_blocks([block])[0]
+        self.assertEqual(result["category"], "assessment")
+        self.assertFalse(result["include_in_narration"])
 
     def test_numbered_question_heading_is_kept_when_numbered_sections_follow(self):
         blocks = [
@@ -205,15 +279,17 @@ class PipelineBlockBoundaryTests(SimpleTestCase):
             },
         ]
 
-        classified = classify_blocks(blocks)
+        blocks[0]["docling_label"] = "section_header"
+        blocks[2]["docling_label"] = "section_header"
+        classified = classified_fixture(blocks, ["lesson_content"] * 3)
         teaching = [
             block for block in classified
             if block["category"] in {"lesson_content", "needs_review"}
         ]
         objects = build_learning_objects(teaching)
 
-        self.assertEqual(classified[0]["category"], "needs_review")
-        self.assertEqual(objects[0]["title"], "What is Matter?")
+        self.assertEqual(classified[0]["category"], "lesson_content")
+        self.assertEqual(objects[0]["title"], "1. What is Matter?")
 
 
 class LessonPipelineTests(TestCase):
@@ -247,7 +323,7 @@ class LessonPipelineTests(TestCase):
 
     @patch(
         "lessons.services.lesson_pipeline.extract_lesson_pdf_blocks",
-        return_value=(lesson_blocks(), []),
+        return_value=(lesson_blocks(), [], []),
     )
     def test_jean_pipeline_writes_mavia_learning_contract(self, _extract):
         generate_material_outputs(self.material, propagate_validation_error=True)
@@ -266,7 +342,7 @@ class LessonPipelineTests(TestCase):
 
     @patch(
         "lessons.services.lesson_pipeline.extract_lesson_pdf_blocks",
-        return_value=(lesson_blocks(), []),
+        return_value=(lesson_blocks(), [], []),
     )
     def test_regeneration_returns_material_to_confirmation_gate(self, _extract):
         self.material.generated_json = {"learning_objects_confirmed": True}
@@ -278,7 +354,8 @@ class LessonPipelineTests(TestCase):
         self.assertFalse(self.material.generated_json["learning_objects_confirmed"])
 
     @patch("lessons.services.lesson_pipeline.extract_lesson_pdf_blocks")
-    def test_assessment_pdf_still_hands_questions_to_mavia(self, extract):
+    @patch("lessons.services.lesson_pipeline.classify_blocks")
+    def test_assessment_pdf_still_hands_questions_to_mavia(self, classify, extract):
         extract.return_value = ([
             {
                 "block_id": index,
@@ -295,15 +372,34 @@ class LessonPipelineTests(TestCase):
                 "Why does a solid keep its shape?",
                 "Which object is a solid?",
             ])
-        ], [])
+        ], [], [])
 
+        # The role detector requires at least five assessment blocks.
+        for index in range(3, 5):
+            extract.return_value[0].append({"block_id": index, "page": 1,
+                                            "text": f"What is property {index}?"})
+        classify.return_value = classified_fixture(extract.return_value[0], ["assessment"] * 5)
         generate_material_outputs(self.material, propagate_validation_error=True)
 
         self.material.refresh_from_db()
         self.assertEqual(self.material.generated_json["document_role"], "assessment")
         self.assertEqual(self.material.learning_objects.count(), 0)
-        self.assertEqual(self.material.questions.count(), 3)
-        self.assertEqual(len(self.material.generated_json["questions"]), 3)
+        self.assertEqual(self.material.questions.count(), 5)
+        self.assertEqual(len(self.material.generated_json["questions"]), 5)
+
+    @patch("lessons.services.lesson_pipeline.extract_lesson_pdf_blocks")
+    @patch("lessons.services.lesson_pipeline.classify_blocks")
+    def test_extractor_requires_three_item_result(self, classify, extract):
+        for result in ((lesson_blocks(), []), (lesson_blocks(), [], [], [])):
+            with self.subTest(item_count=len(result)):
+                extract.return_value = result
+                with self.assertRaisesMessage(
+                    LessonPipelineUnavailableError, "unsupported result shape",
+                ):
+                    generate_material_outputs(self.material, propagate_validation_error=True)
+                self.material.refresh_from_db()
+                self.assertEqual(self.material.status, LearningMaterial.Status.FAILED)
+        classify.assert_not_called()
 
     @patch(
         "lessons.services.lesson_pipeline.extract_lesson_pdf_blocks",

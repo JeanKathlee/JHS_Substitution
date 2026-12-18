@@ -6,11 +6,11 @@ Questions screen. Labelling happens there; until then, and for a "create"
 question that has no LOTS/HOTS tier, nothing reaches the learners' bank.
 """
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from django.test import TestCase
 
-from .models import CourseGroup, LearningMaterial, OutlineNode, Question
+from .models import CourseGroup, LearningMaterial, OutlineNode, ExtractedQuestion as Question
 from question_generation.models import Question as BankQuestion
 from .services import question_workflow
 from .services.question_workflow import (
@@ -46,18 +46,18 @@ class QuestionLabellingTests(TestCase):
         )
 
     def upload(self):
-        with patch.object(question_workflow, "classify_question", side_effect=classifier_must_not_run):
+        with patch("question_generation.services.teacher_questions._get_classifier", side_effect=classifier_must_not_run):
             synchronize_detected_questions(self.pdf, [BLOCK])
         return Question.objects.get(material=self.pdf)
 
     def label(self, result):
-        with patch.object(question_workflow, "classify_question", return_value=result):
+        with patch("question_generation.services.teacher_questions._get_classifier", return_value=Mock(classify=Mock(return_value=result))), patch("question_generation.services.teacher_questions.build_index"):
             return self.client.post(
-                f"/api/courses/{self.course.id}/outline-nodes/{self.node.id}/label-questions/"
+                f"/api/generation/topics/{self.node.id}/questions/label/"
             )
 
     def test_upload_stores_printed_questions_unlabelled(self):
-        question = self.upload()
+        question = BankQuestion.objects.get(extracted_question=self.upload())
 
         self.assertEqual(
             (question.bloom_level, question.thinking_order, question.category), ("", "", ""),
@@ -82,46 +82,48 @@ class QuestionLabellingTests(TestCase):
         )
 
     def test_an_unlabelled_question_is_not_given_to_learners(self):
-        question = self.upload()
+        question = BankQuestion.objects.get(extracted_question=self.upload())
 
-        self.assertFalse(question_workflow.is_given_to_learners(question))
+        self.assertNotEqual(question.status, "final")
 
     def test_the_questions_step_labels_them(self):
-        question = self.upload()
+        question = BankQuestion.objects.get(extracted_question=self.upload())
 
         response = self.label(LOT)
 
         self.assertEqual(response.status_code, 200)
         question.refresh_from_db()
         self.assertEqual(question.thinking_order, "LOT")
-        self.assertTrue(question_workflow.is_given_to_learners(question))
+        # Labelling alone cannot approve a question with no answer or concept.
+        self.assertEqual(question.status, "review")
 
     def test_a_create_question_counts_as_labelled_but_stays_out_of_the_quiz(self):
-        question = self.upload()
+        question = BankQuestion.objects.get(extracted_question=self.upload())
 
         self.label(CREATE)
 
         question.refresh_from_db()
         self.assertEqual(question.bloom_level, "create")
         self.assertEqual(question.thinking_order, "")
-        self.assertFalse(question_workflow.is_given_to_learners(question))
+        self.assertNotEqual(question.status, "final")
         # Labelled, so it no longer waits: a second pass has nothing to do.
-        with patch.object(question_workflow, "classify_question", side_effect=classifier_must_not_run):
-            self.assertEqual(question_workflow.label_printed_questions(self.node), 0)
+        from question_generation.services.teacher_questions import label_printed
+        with patch("question_generation.services.teacher_questions._get_classifier", side_effect=classifier_must_not_run):
+            self.assertEqual(label_printed(self.node), 0)
 
     def test_a_failure_is_reported_for_try_again(self):
         self.upload()
 
-        with patch.object(question_workflow, "classify_question", side_effect=RuntimeError("model missing")):
+        with patch("question_generation.services.teacher_questions._get_classifier", side_effect=RuntimeError("model missing")), patch("question_generation.services.teacher_questions.build_index"):
             response = self.client.post(
-                f"/api/courses/{self.course.id}/outline-nodes/{self.node.id}/label-questions/"
+                f"/api/generation/topics/{self.node.id}/questions/label/"
             )
 
         self.assertEqual(response.status_code, 503)
         self.assertIn("model missing", response.data["detail"])
 
     def test_processing_the_pdf_again_keeps_an_existing_label(self):
-        question = self.upload()
+        question = BankQuestion.objects.get(extracted_question=self.upload())
         self.label(LOT)
 
         self.upload()

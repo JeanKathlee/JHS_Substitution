@@ -7,6 +7,7 @@ import {
   createOutlineNode,
   deleteOutlineNode,
   fetchCourse,
+  fetchCourseOutlineTemplate,
   updateOutlineNode,
   uploadCoursePdf,
 } from "../api";
@@ -38,6 +39,7 @@ export default function CourseDetailPage() {
   const [error, setError] = useState("");
   const [outlineBusy, setOutlineBusy] = useState(false);
   const [hierarchyBusy, setHierarchyBusy] = useState(false);
+  const [templateBusy, setTemplateBusy] = useState(false);
   const [uploadMessage, setUploadMessage] = useState("");
   const [outlineMessage, setOutlineMessage] = useState("");
   const [nodeToDelete, setNodeToDelete] = useState(null);
@@ -119,6 +121,31 @@ export default function CourseDetailPage() {
     }
   }
 
+  async function handleTemplateDownload() {
+    setTemplateBusy(true);
+    setError("");
+
+    try {
+      const templateBlob = await fetchCourseOutlineTemplate();
+      const downloadUrl = URL.createObjectURL(templateBlob);
+
+      const link = document.createElement("a");
+      link.href = downloadUrl;
+      link.download = "DepEd_Course_Outline.docx";
+
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      URL.revokeObjectURL(downloadUrl);
+    } catch (err) {
+      setError(
+        err.message || "Unable to download the course outline template."
+      );
+    } finally {
+      setTemplateBusy(false);
+    }
+  }
   async function handleConfirmOutline() {
     if (!course?.outline || !course?.hierarchy?.length) return;
 
@@ -212,11 +239,30 @@ export default function CourseDetailPage() {
       </section>
 
       <section className="card" style={{ marginBottom: "1.25rem" }}>
-        <h3>Upload course PDF</h3>
-        <p className="muted-text">
-          Upload either a course outline or lesson material. Mavia identifies the document automatically:
-          outlines extend the hierarchy, while lesson materials are placed under the matching topic or subtopic.
-        </p>
+      <h3>Course outline</h3>
+
+      <p className="muted-text">
+        Download and complete the course outline template. When finished,
+        export it as a PDF and upload the PDF below.
+      </p>
+
+      <div className="action-row" style={{ marginBottom: "1rem" }}>
+        <button
+          type="button"
+          className="btn btn-secondary"
+          onClick={handleTemplateDownload}
+          disabled={templateBusy}
+        >
+          {templateBusy
+            ? "Downloading..."
+            : "Download course outline template"}
+        </button>
+      </div>
+
+      <p className="muted-text">
+        Upload the completed course outline PDF. MAVIA will extract its
+        modules and lessons for your review.
+      </p>
         <div className="action-row">
           <label className="btn btn-primary">
             {outlineBusy ? "Processing..." : "Upload PDF"}

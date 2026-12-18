@@ -80,6 +80,8 @@ def _contexts(blocks):
 
 
 def classify_blocks(blocks):
+    if not blocks:
+        return []
     artifact, encoder = _load_classifier()
     feature_mode = artifact.get("feature_mode", "Target + context")
     texts = [block.get("text", "") for block in blocks]
@@ -97,13 +99,37 @@ def classify_blocks(blocks):
     else:
         features = target_vectors
 
-    predictions = artifact["model"].predict(features)
+    model = artifact["model"]
+    predictions = model.predict(features)
+    scores = np.asarray(model.decision_function(features), dtype=float)
+    
+    # for block in classified:
+    # print("TEXT:", block["text"])
+    # print("CATEGORY:", block["category"])
+    # print("SCORES:", block["decision_scores"])
+    # print()
+
+    classes = [str(label) for label in model.classes_]
+    if (
+        set(classes) != VALID_MODEL_LABELS
+        or len(classes) != len(VALID_MODEL_LABELS)
+        or len(predictions) != len(blocks)
+        or any(str(label) not in VALID_MODEL_LABELS for label in predictions)
+        or scores.shape != (len(blocks), len(classes))
+        or not np.isfinite(scores).all()
+    ):
+        raise LessonClassificationPending("Classifier returned invalid decision scores.")
     classified = []
-    for block, prediction in zip(blocks, predictions):
+    for block, prediction, row_scores in zip(blocks, predictions, scores):
         category = str(prediction)
         classified_block = dict(block)
         classified_block["category"] = category
         classified_block["include_in_narration"] = category == "lesson_content"
+
+        classified_block.update(
+            predicted_category=category,
+            decision_scores=dict(zip(classes, map(float, row_scores))),
+        )
         classified.append(classified_block)
 
     return classified

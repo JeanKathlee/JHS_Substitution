@@ -3,14 +3,14 @@ import { describe, expect, it } from "vitest";
 import { buildGraph, classifyDrop, conceptsToReview, highlightRoles, pathEdges, splitLinked } from "./graphModel";
 
 const link = (linkId, conceptId, title, extra = {}) => ({ link_id: linkId, concept_id: conceptId, title, ...extra });
-const step = (id, position, title, prerequisites = [], suggestions = []) => ({
-  concept_id: id, position, title, kind: "text", content: "", prerequisites, suggestions,
+const step = (id, position, title, prerequisites = [], suggestions = [], depth = 0) => ({
+  concept_id: id, position, title, kind: "text", content: "", prerequisites, suggestions, dag_depth: depth,
 });
 
 const STEPS = [
   step(1, 1, "Matter"),
-  step(2, 2, "Solid", [link(10, 1, "Matter")]),
-  step(3, 3, "Liquid", [link(11, 1, "Matter")], [link(20, 2, "Solid", { reason: "Liquid's text names Solid in 1 of 1 passages; Solid's text never names Liquid.", cross_section: true })]),
+  step(2, 2, "Solid", [link(10, 1, "Matter")], [], 1),
+  step(3, 3, "Liquid", [link(11, 1, "Matter")], [link(20, 2, "Solid", { reason: "Liquid's text names Solid in 1 of 1 passages; Solid's text never names Liquid." })], 1),
   step(4, 4, "Summary"),
 ];
 
@@ -26,6 +26,16 @@ describe("buildGraph", () => {
     const graph = buildGraph(STEPS);
     expect(at(graph, 2).y).toBe(at(graph, 3).y);
     expect(at(graph, 2).x).not.toBe(at(graph, 3).x);
+  });
+
+  it("uses backend depth even when the displayed links skip a level", () => {
+    const graph = buildGraph([
+      step(1, 1, "Matter"),
+      step(2, 2, "Changes", [link(10, 1, "Matter")], [], 2),
+    ]);
+    expect(graph.nodes.filter((node) => node.type === "tier").map((node) => node.data.number))
+      .toEqual([1, 3]);
+    expect(graph.edges[0].type).toBe("lane");
   });
 
   it("puts unlinked concepts in a labelled strip below the graph", () => {
@@ -72,8 +82,8 @@ describe("buildGraph", () => {
   it("sends a link that skips a tier down a side lane, outside every band", () => {
     const steps = [
       step(1, 1, "Matter"),
-      step(2, 2, "Solid", [link(10, 1, "Matter")]),
-      step(3, 3, "Changes", [link(11, 2, "Solid"), link(12, 1, "Matter")]),
+      step(2, 2, "Solid", [link(10, 1, "Matter")], [], 1),
+      step(3, 3, "Changes", [link(11, 2, "Solid"), link(12, 1, "Matter")], [], 2),
     ];
     const graph = buildGraph(steps);
     const edge = (id) => graph.edges.find((item) => item.id === `link-${id}`);
@@ -89,9 +99,9 @@ describe("buildGraph", () => {
   it("gives each skipping link its own lane", () => {
     const steps = [
       step(1, 1, "A"),
-      step(2, 2, "B", [link(10, 1, "A")]),
-      step(3, 3, "C", [link(11, 2, "B"), link(12, 1, "A")]),
-      step(4, 4, "D", [link(13, 3, "C"), link(14, 1, "A")]),
+      step(2, 2, "B", [link(10, 1, "A")], [], 1),
+      step(3, 3, "C", [link(11, 2, "B"), link(12, 1, "A")], [], 2),
+      step(4, 4, "D", [link(13, 3, "C"), link(14, 1, "A")], [], 3),
     ];
     const lanes = buildGraph(steps).edges.filter((edge) => edge.type === "lane");
 

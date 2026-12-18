@@ -1,6 +1,6 @@
 from rest_framework.test import APITestCase
 
-from lessons.models import CourseGroup, LearningMaterial, OutlineNode, Question
+from lessons.models import CourseGroup, LearningMaterial, OutlineNode, ExtractedQuestion as Question
 from user.models import User
 
 

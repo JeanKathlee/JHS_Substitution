@@ -186,7 +186,7 @@ class PublishedPathTests(TopicFixture):
         GeneratedQuestion.objects.create(
             node=self.objects["Solid"], question_text="Does a solid keep its shape?",
             question_format="TF", correct_answer="True", explanation="Its particles are fixed.",
-            bloom_level="remember", thinking_order="LOT", status="final",
+            bloom_level="remember", thinking_order="LOT", status="final", paired_by="auto",
         )
         GeneratedQuestion.objects.create(
             node=self.objects["Solid"], question_text="A draft", question_format="TF",
@@ -316,17 +316,17 @@ class PublishedPathTests(TopicFixture):
         GeneratedQuestion.objects.create(
             node=self.objects["Solid"], question_text="Second LOT (kept)",
             question_format="TF", correct_answer="True", thinking_order="LOT",
-            bloom_level="remember", status="final",
+            bloom_level="remember", status="final", paired_by="auto",
         )
         GeneratedQuestion.objects.create(
             node=self.objects["Solid"], question_text="A HOT question",
             question_format="TF", correct_answer="False", thinking_order="HOT",
-            bloom_level="analyze", status="final",
+            bloom_level="analyze", status="final", paired_by="auto",
         )
         GeneratedQuestion.objects.create(
             node=self.objects["Solid"], question_text="Second HOT (should be dropped)",
             question_format="TF", correct_answer="True", thinking_order="HOT",
-            bloom_level="analyze", status="final",
+            bloom_level="analyze", status="final", paired_by="auto",
         )
 
         solid = next(step for step in self._get("TEACHER").json()["steps"] if step["title"] == "Solid")
@@ -440,14 +440,11 @@ class TeacherLinkTests(TopicFixture):
 
 
 class SplitPassageTests(TestCase):
-    """A passage the chunker cut into "(Part 1 of 2)" pieces is one concept.
+    """The lesson pipeline groups a passage's parts before path generation.
 
-    Publishing merges the pieces, but a ``LearningPathStep`` records only the
-    first piece's group. The published path used to read just that group, so
-    the later parts' narration never reached a student -- and when question
-    generation put the concept's questions on a later part, the step had none
-    and the engine skipped the whole concept. Seen on "Reproduction Among
-    Flowering Plants": the lesson opened at its third chunk.
+    Publishing must preserve every grouped part's text, audio and questions.
+    It no longer guesses that separately grouped, similarly named objects
+    should be one concept.
     """
 
     def setUp(self):
@@ -462,12 +459,17 @@ class SplitPassageTests(TestCase):
             },
         )
         self.parts = []
+        passage_group = LearningObjectGroup.objects.create(
+            outline_node=self.topic, label="Reproduction in Flowering Plants",
+        )
         for order, (title, content) in enumerate([
             ("Reproduction in Flowering Plants (Part 1 of 2)", "Flowering plants reproduce sexually."),
             ("Reproduction in Flowering Plants (Part 2 of 2)", "A flower holds male and female parts."),
             ("Stamen", "The stamen makes pollen."),
         ]):
-            group = LearningObjectGroup.objects.create(outline_node=self.topic, label=title)
+            group = passage_group if order < 2 else LearningObjectGroup.objects.create(
+                outline_node=self.topic, label=title,
+            )
             obj = LearningObject.objects.create(
                 material=self.material, group=group, title=title, content=content, order=order,
             )
@@ -486,12 +488,12 @@ class SplitPassageTests(TestCase):
         self.question = GeneratedQuestion.objects.create(
             node=self.parts[1], question_text="Can one flower hold male and female parts?",
             question_format="TF", correct_answer="True", bloom_level="remember",
-            thinking_order="LOT", status="final",
+            thinking_order="LOT", status="final", paired_by="auto",
         )
         GeneratedQuestion.objects.create(
             node=self.parts[2], question_text="Does the stamen make pollen?",
             question_format="TF", correct_answer="True", bloom_level="remember",
-            thinking_order="LOT", status="final",
+            thinking_order="LOT", status="final", paired_by="auto",
         )
         save_learning_path(self.topic)
         self.path = get_published_path(self.topic, include_answers=False)

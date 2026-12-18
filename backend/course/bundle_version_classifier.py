@@ -76,7 +76,7 @@ def parse_result(raw_text):
         "reason": " ".join(reason.split())[:500],
     }
 
-
+#main
 def classify_bundle(*, concept_label, baseline_text, candidate_text):
     if not baseline_text.strip():
         raise BundleClassificationError("The Standard bundle has no text.")

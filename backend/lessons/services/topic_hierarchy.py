@@ -75,5 +75,4 @@ def build_topic_hierarchy(extracted_blocks):
             item["order"] = child_order
             child_orders[parent_key] = child_order + 1
         hierarchy.append(item)
-
     return hierarchy

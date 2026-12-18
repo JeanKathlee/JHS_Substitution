@@ -72,15 +72,20 @@ def cosine_similarity(first_vector, second_vector):
 
 
 def section_bundles(objects):
+    """Bundle consecutive specific sections, not generic fallback labels."""
     bundles = []
     for obj in objects:
         section = normalize_section(obj.section_title)
-        if bundles and section and section == normalize_section(bundles[-1][0].section_title):
+        if (
+            bundles
+            and section
+            and section not in GENERIC_SECTIONS
+            and section == normalize_section(bundles[-1][0].section_title)
+        ):
             bundles[-1].append(obj)
         else:
             bundles.append([obj])
     return bundles
-
 
 def bundle_embedding(objects):
     vectors = [obj.embedding for obj in objects if obj.embedding]
@@ -100,17 +105,20 @@ def score_section_bundle(bundle, members, engine=None):
     has_section_context = bool(normalize_section(section)) and all(
         normalize_section(value) for value in member_sections
     )
+
     by_material = defaultdict(list)
     for member in members:
         if member.material_id == bundle[0].material_id:
             return None
         by_material[member.material_id].append(member)
-
+    #4 KUHA EMBEDDINGS
     vector = bundle_embedding(bundle)
+    #4 NEW BUNDLE EMBEDDING
     scores = [
         cosine_similarity(vector, bundle_embedding(objects))
         for objects in by_material.values()
     ]
+    #WEAKEST SIMILARITY
     if not scores or any(score is None for score in scores):
         return None
     score = min(scores)
@@ -120,11 +128,12 @@ def score_section_bundle(bundle, members, engine=None):
         return score
     return None
 
-
+#1
 @transaction.atomic
 def group_material_learning_objects(material, *, runtime_instance=None):
     if material.outline_node_id is None:
         raise ValueError("Match the material to a subtopic first.")
+    #1 GET EXISITING GROUP AND NEW PDF OBJECT
     groups = list(
         LearningObjectGroup.objects.filter(outline_node_id=material.outline_node_id)
         .prefetch_related("learning_objects")
@@ -132,15 +141,20 @@ def group_material_learning_objects(material, *, runtime_instance=None):
     )
     members = {group.pk: list(group.learning_objects.all()) for group in groups}
     objects = list(material.learning_objects.order_by("order", "id"))
+
     created_count = joined_count = 0
+    #2 PUNDOKON
     for bundle in section_bundles(objects):
         if any(obj.group_id is not None for obj in bundle):
             continue
+        #6 CHOOSE OR MAKE NEW GROUP
         ranked = []
+        #3 COMPARE NEW BUNDLE SA EACH EXISTING GROUP
         for group in groups:
             score = score_section_bundle(bundle, members[group.pk])
             if score is not None:
                 ranked.append((score, group))
+        #HAN-AY
         ranked.sort(key=lambda row: (-row[0], row[1].pk))
         if ranked and ranked[0][0] >= AUTO_GROUP_THRESHOLD:
             group = ranked[0][1]
@@ -153,7 +167,7 @@ def group_material_learning_objects(material, *, runtime_instance=None):
             groups.append(group)
             members[group.pk] = []
             created_count += 1
-
+        #7 SAVE
         LearningObject.objects.filter(pk__in=[obj.pk for obj in bundle]).update(group=group)
         for obj in bundle:
             obj.group_id = group.pk
@@ -166,7 +180,6 @@ def group_material_learning_objects(material, *, runtime_instance=None):
     }
 
 
-# Jean's original public name.
 group_learning_objects = group_material_learning_objects
 
 
